@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Discover your next favourite fashion pieces.">
+  <title>Your Fashion Store | Discover Your Style</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: Arial, sans-serif;
+      background: #faf9f6;
+      color: #242424;
+    }
+    header {
+      background: #fff;
+      padding: 20px 6%;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #eee;
+    }
+    .logo {
+      font-size: 24px;
+      font-weight: bold;
+      letter-spacing: 2px;
+    }
+    nav { display: flex; gap: 22px; }
+    nav a {
+      text-decoration: none;
+      color: #333;
+      font-size: 14px;
+    }
+    .cart {
+      border: 1px solid #333;
+      padding: 9px 15px;
+      border-radius: 4px;
+    }
+    .hero {
+      min-height: 430px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      text-align: center;
+      padding: 50px 20px;
+      background: #e9e3dc;
+    }
+    .hero p {
+      letter-spacing: 3px;
+      font-size: 12px;
+      margin-bottom: 18px;
+    }
+    .hero h1 {
+      font-family: Georgia, serif;
+      font-size: clamp(38px, 7vw, 68px);
+      font-weight: normal;
+      margin-bottom: 18px;
+    }
+    .hero button {
+      background: #242424;
+      color: white;
+      padding: 14px 30px;
+      border: none;
+      cursor: pointer;
+      margin-top: 20px;
+    }
+    .section {
+      padding: 60px 6%;
+      text-align: center;
+    }
+    .section h2 {
+      font-family: Georgia, serif;
+      font-size: 34px;
+      font-weight: normal;
+      margin-bottom: 12px;
+    }
+    .section p { color: #777; }
+    .categories {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+      margin-top: 35px;
+    }
+    .category {
+      background: #eee8e1;
+      min-height: 180px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: Georgia, serif;
+      font-size: 24px;
+    }
+    footer {
+      background: #242424;
+      color: white;
+      padding: 30px;
+      text-align: center;
+      font-size: 13px;
+    }
+    @media (max-width: 600px) {
+      header { flex-wrap: wrap; gap: 15px; }
+      nav { gap: 12px; }
+      .categories { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="logo">YOUR BRAND</div>
+    <nav>
+      <a href="#">Home</a>
+      <a href="#categories">Collections</a>
+      <a href="#about">About</a>
+    </nav>
+    <div class="cart">Cart (0)</div>
+  </header>
+
+  <section class="hero">
+    <p>NEW COLLECTION</p>
+    <h1>Style That Speaks.</h1>
+    <p>Discover fashion that feels like you.</p>
+    <button onclick="document.getElementById('categories').scrollIntoView({behavior:'smooth'})">
+      EXPLORE COLLECTION
+    </button>
+  </section>
+
+  <section class="section" id="categories">
+    <h2>Explore Our Collections</h2>
+    <p>Find your style. Make it yours.</p>
+    <div class="categories">
+      <div class="category">New Arrivals</div>
+      <div class="category">Women's Fashion</div>
+      <div class="category">Men's Fashion</div>
+    </div>
+  </section>
+
+  <section class="section" id="about">
+    <h2>Welcome to Our Store</h2>
+    <p>Quality fashion, thoughtfully selected for you.</p>
+  </section>
+
+  <footer>
+    © 2026 YOUR BRAND. All rights reserved.
+  </footer>
+</body>
+</html>
