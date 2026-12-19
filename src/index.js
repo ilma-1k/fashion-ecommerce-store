@@ -4,6 +4,7 @@ const encoder = new TextEncoder();
 function base64url(bytes) {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
+
   return btoa(binary)
     .replace(/=/g, "")
     .replace(/\+/g, "-")
@@ -13,6 +14,7 @@ function base64url(bytes) {
 function fromBase64url(value) {
   const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
   const padded = base64 + "=".repeat((4 - base64.length % 4) % 4);
+
   return Uint8Array.from(atob(padded), c => c.charCodeAt(0));
 }
 
@@ -34,6 +36,18 @@ async function sign(value, secret) {
   return base64url(new Uint8Array(signature));
 }
 
+function constantTimeEqual(a, b) {
+  if (a.length !== b.length) return false;
+
+  let difference = 0;
+
+  for (let i = 0; i < a.length; i++) {
+    difference |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+
+  return difference === 0;
+}
+
 async function createSession(secret) {
   const payload = base64url(
     encoder.encode(JSON.stringify({
@@ -42,6 +56,7 @@ async function createSession(secret) {
   );
 
   const signature = await sign(payload, secret);
+
   return `${payload}.${signature}`;
 }
 
@@ -52,21 +67,32 @@ async function verifySession(request, secret) {
   if (!match) return false;
 
   try {
-    const [payload, signature] = match[1].split(".");
+    const parts = match[1].split(".");
+
+    if (parts.length !== 2) return false;
+
+    const [payload, signature] = parts;
+
     if (!payload || !signature) return false;
 
     const expectedSignature = await sign(payload, secret);
 
-    if (signature !== expectedSignature) return false;
+    if (!constantTimeEqual(signature, expectedSignature)) {
+      return false;
+    }
 
     const data = JSON.parse(
       new TextDecoder().decode(fromBase64url(payload))
     );
 
-    return data.exp > Date.now();
+    return Number.isFinite(data.exp) && data.exp > Date.now();
   } catch {
     return false;
   }
+}
+
+function isSameOrigin(request, url) {
+  return request.headers.get("Origin") === url.origin;
 }
 
 const loginPage = `
@@ -74,13 +100,14 @@ const loginPage = `
 <html>
 <head>
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Admin Login</title>
+  <title>Fashion Store Admin</title>
 </head>
 <body>
   <h1>Fashion Store Admin</h1>
+
   <form method="POST" action="/api/admin/login">
     <label>Admin Password</label><br>
-    <input type="password" name="password" required>
+    <input type="password" name="password" required maxlength="256">
     <button type="submit">Login</button>
   </form>
 </body>
@@ -91,7 +118,22 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    if (!env.ADMIN_PASSWORD || !env.SESSION_SECRET) {
+      return new Response("Server configuration error", {
+        status: 500
+      });
+    }
+
     if (url.pathname === "/api/test-db") {
+      const authenticated = await verifySession(
+        request,
+        env.SESSION_SECRET
+      );
+
+      if (!authenticated) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+
       const result = await env.DB.prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
       ).all();
@@ -105,12 +147,33 @@ export default {
 
     if (url.pathname === "/admin/login" && request.method === "GET") {
       return new Response(loginPage, {
-        headers: { "Content-Type": "text/html; charset=utf-8" }
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store"
+        }
       });
     }
 
-    if (url.pathname === "/api/admin/login" && request.method === "POST") {
-      const form = await request.formData();
+    if (
+      url.pathname === "/api/admin/login" &&
+      request.method === "POST"
+    ) {
+      if (!isSameOrigin(request, url)) {
+        return new Response("Invalid request origin", {
+          status: 403
+        });
+      }
+
+      let form;
+
+      try {
+        form = await request.formData();
+      } catch {
+        return new Response("Invalid form submission", {
+          status: 400
+        });
+      }
+
       const password = form.get("password");
 
       if (
@@ -118,23 +181,38 @@ export default {
         password.length > 256 ||
         password !== env.ADMIN_PASSWORD
       ) {
-        return new Response("Incorrect password", { status: 401 });
+        return new Response("Incorrect password", {
+          status: 401
+        });
       }
 
-      const session = await createSession(env.ADMIN_PASSWORD);
+      const session = await createSession(env.SESSION_SECRET);
 
       return new Response(null, {
         status: 303,
         headers: {
           "Location": "/admin",
+          "Cache-Control": "no-store",
           "Set-Cookie": `admin_session=${session}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=28800`
         }
       });
     }
 
-    if (url.pathname === "/api/admin/logout" && request.method === "POST") {
-      return new Response("Logged out", {
+    if (
+      url.pathname === "/api/admin/logout" &&
+      request.method === "POST"
+    ) {
+      if (!isSameOrigin(request, url)) {
+        return new Response("Invalid request origin", {
+          status: 403
+        });
+      }
+
+      return new Response(null, {
+        status: 303,
         headers: {
+          "Location": "/admin/login",
+          "Cache-Control": "no-store",
           "Set-Cookie": "admin_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
         }
       });
@@ -143,21 +221,37 @@ export default {
     if (url.pathname === "/admin") {
       const authenticated = await verifySession(
         request,
-        env.ADMIN_PASSWORD
+        env.SESSION_SECRET
       );
 
       if (!authenticated) {
-        return Response.redirect(`${url.origin}/admin/login`, 303);
+        return Response.redirect(
+          `${url.origin}/admin/login`,
+          303
+        );
       }
 
       return new Response(`
-        <h1>Fashion Store Admin</h1>
-        <p>You are successfully logged in!</p>
-        <form method="POST" action="/api/admin/logout">
-          <button type="submit">Logout</button>
-        </form>
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Fashion Store Admin</title>
+        </head>
+        <body>
+          <h1>Fashion Store Admin</h1>
+          <p>You are successfully logged in!</p>
+
+          <form method="POST" action="/api/admin/logout">
+            <button type="submit">Logout</button>
+          </form>
+        </body>
+        </html>
       `, {
-        headers: { "Content-Type": "text/html; charset=utf-8" }
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store"
+        }
       });
     }
 
