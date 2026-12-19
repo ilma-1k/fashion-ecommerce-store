@@ -5,6 +5,8 @@ const LOCKOUT_DURATION = 15 * 60 * 1000;
 const MAX_ORDER_ITEMS = 30;
 const MAX_ORDER_QUANTITY = 100;
 
+// -------------------- SECURITY --------------------
+
 function base64url(bytes) {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -93,6 +95,8 @@ async function clearLoginAttempts(env, ip) {
     "DELETE FROM admin_login_attempts WHERE ip_address = ?"
   ).bind(ip).run();
 }
+
+// -------------------- HELPERS --------------------
 
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, character => ({
@@ -220,9 +224,19 @@ function dashboardPage(data) {
 
 function productsPage(products) {
   const rows = products.map(p => `
-    <tr><td>${escapeHtml(p.product_name)}</td><td>${escapeHtml(p.category)}</td>
-    <td>${escapeHtml(p.brand || "-")}</td><td>${p.variant_count}</td>
-    <td>${p.is_active ? "Active" : "Inactive"}</td></tr>`).join("");
+    <tr>
+      <td>${escapeHtml(p.product_name)}</td>
+      <td>${escapeHtml(p.category)}</td>
+      <td>${escapeHtml(p.brand || "-")}</td>
+      <td>${p.variant_count}</td>
+      <td>${p.is_active ? "Active" : "Inactive"}</td>
+      <td>
+        <button type="button" class="secondary" onclick="editProduct(${p.product_id})">Edit</button>
+        <button type="button" onclick="changeProductStatus(${p.product_id},${p.is_active ? 0 : 1})">
+          ${p.is_active ? "Deactivate" : "Reactivate"}
+        </button>
+      </td>
+    </tr>`).join("");
 
   return `<!DOCTYPE html><html><head><meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -230,66 +244,260 @@ function productsPage(products) {
   ${sharedStyles}
   .variant{border:1px solid var(--border);border-radius:8px;padding:15px;margin:15px 0}
   .remove{background:#8b3434;padding:8px 12px}
+  .edit-panel{display:none}
   </style></head><body><div class="layout">
   ${sidebar("products")}<main class="main">
-  <h1>Products</h1><p class="subtitle">Add and manage your clothing collection.</p>
-  <section class="panel"><h2>Add a New Product</h2>
-  <form id="productForm"><div class="grid">
+  <h1>Products</h1>
+  <p class="subtitle">Add and manage your clothing collection.</p>
+
+  <section class="panel">
+  <h2>Add a New Product</h2>
+  <form id="productForm">
+  <div class="grid">
   <label>Product Name *<input name="product_name" required maxlength="150"></label>
   <label>Category *<select name="category" required>
-  <option value="">Select category</option><option>Men</option><option>Women</option>
-  <option>Kids</option><option>Accessories</option><option>Other</option></select></label>
+  <option value="">Select category</option><option>Men</option>
+  <option>Women</option><option>Kids</option>
+  <option>Accessories</option><option>Other</option></select></label>
   <label>Brand<input name="brand" maxlength="100"></label>
   <label>Image URL<input name="image_url" type="url" maxlength="1000"></label>
-  </div><label>Description<textarea name="description" maxlength="2000"></textarea></label>
-  <h2>Product Variants</h2><div id="variants"></div>
+  </div>
+  <label>Description<textarea name="description" maxlength="2000"></textarea></label>
+  <h2>Product Variants</h2>
+  <div id="variants"></div>
   <button type="button" class="secondary" id="addVariant">+ Add Another Variant</button>
   <p><button type="submit" id="saveButton">Save Product</button></p>
-  <div id="message" role="status"></div></form></section>
-  <section class="panel"><h2>Saved Products</h2><div class="table-wrap">
-  <table><thead><tr><th>Product</th><th>Category</th><th>Brand</th><th>Variants</th><th>Status</th></tr></thead>
-  <tbody>${rows || '<tr><td colspan="5">No products added yet.</td></tr>'}</tbody></table>
-  </div></section></main></div>
+  <div id="message" role="status"></div>
+  </form></section>
+
+  <section class="panel">
+  <h2>Edit Product</h2>
+  <div id="editPanel" class="edit-panel">
+    <form id="editForm">
+      <input type="hidden" name="product_id">
+      <div class="grid">
+        <label>Product Name *<input name="product_name" required maxlength="150"></label>
+        <label>Category *<input name="category" required maxlength="100"></label>
+        <label>Brand<input name="brand" maxlength="100"></label>
+        <label>Image URL<input name="image_url" type="url" maxlength="1000"></label>
+      </div>
+      <label>Description<textarea name="description" maxlength="2000"></textarea></label>
+      <h3>Variants</h3>
+      <div id="editVariants"></div>
+      <button type="button" class="secondary" id="addEditVariant">+ Add Another Variant</button>
+      <p>
+        <button type="submit" id="editSaveButton">Save Changes</button>
+        <button type="button" class="secondary" onclick="closeEdit()">Close</button>
+      </p>
+      <div id="editMessage" role="status"></div>
+    </form>
+  </div>
+  <p id="editInstructions">Select Edit beside a product to change its details.</p>
+  </section>
+
+  <section class="panel">
+  <h2>Saved Products</h2>
+  <div class="table-wrap"><table>
+  <thead><tr>
+    <th>Product</th><th>Category</th><th>Brand</th>
+    <th>Variants</th><th>Status</th><th>Actions</th>
+  </tr></thead>
+  <tbody>${rows || '<tr><td colspan="6">No products added yet.</td></tr>'}</tbody>
+  </table></div>
+  </section>
+  </main></div>
+
   <script>
   const container=document.getElementById("variants");
   const form=document.getElementById("productForm");
   const message=document.getElementById("message");
+
   function addVariant(){
-    const box=document.createElement("div");box.className="variant";
+    const box=document.createElement("div");
+    box.className="variant";
     box.innerHTML='<h3>Variant</h3><div class="grid">'+
-    '<label>Size *<input class="size" required maxlength="40" placeholder="M, L, XL"></label>'+
-    '<label>Colour *<input class="colour" required maxlength="50" placeholder="Black"></label>'+
-    '<label>Selling Price (LKR) *<input class="selling" type="number" min="1" required></label>'+
-    '<label>Cost Price (LKR)<input class="cost" type="number" min="0"></label></div>'+
-    '<button type="button" class="remove">Remove Variant</button>';
-    box.querySelector(".remove").onclick=()=>{if(container.children.length>1)box.remove();};
+      '<label>Size *<input class="size" required maxlength="40"></label>'+
+      '<label>Colour *<input class="colour" required maxlength="50"></label>'+
+      '<label>Selling Price (LKR) *<input class="selling" type="number" min="1" required></label>'+
+      '<label>Cost Price (LKR)<input class="cost" type="number" min="0"></label>'+
+      '</div><button type="button" class="remove">Remove Variant</button>';
+
+    box.querySelector(".remove").onclick=()=>{
+      if(container.children.length>1)box.remove();
+    };
     container.appendChild(box);
   }
-  document.getElementById("addVariant").onclick=addVariant;addVariant();
+
+  document.getElementById("addVariant").onclick=addVariant;
+  addVariant();
+
   form.onsubmit=async e=>{
-    e.preventDefault();const button=document.getElementById("saveButton");
-    button.disabled=true;message.textContent="Saving...";
+    e.preventDefault();
+    const button=document.getElementById("saveButton");
+    button.disabled=true;
+    message.textContent="Saving...";
+
     const variants=[...container.children].map(b=>({
       size:b.querySelector(".size").value.trim(),
       colour:b.querySelector(".colour").value.trim(),
       selling_price_lkr:Number(b.querySelector(".selling").value),
       cost_price_lkr:b.querySelector(".cost").value===""?null:Number(b.querySelector(".cost").value)
     }));
+
     const data={
       product_name:form.elements.product_name.value.trim(),
       category:form.elements.category.value,
       brand:form.elements.brand.value.trim(),
       image_url:form.elements.image_url.value.trim(),
-      description:form.elements.description.value.trim(),variants
+      description:form.elements.description.value.trim(),
+      variants
     };
+
     try{
-      const r=await fetch("/api/admin/products",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
-      const result=await r.json();if(!r.ok)throw new Error(result.error);
-      message.textContent="Product saved successfully. SKUs: "+result.skus.join(", ");
-      setTimeout(()=>location.reload(),1200);
-    }catch(err){message.textContent=err.message||"Unable to save product.";}
-    finally{button.disabled=false;}
+      const r=await fetch("/api/admin/products",{
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify(data)
+      });
+      const result=await r.json();
+      if(!r.ok)throw new Error(result.error);
+      message.textContent="Product saved successfully.";
+      setTimeout(()=>location.reload(),1000);
+    }catch(err){
+      message.textContent=err.message||"Unable to save product.";
+    }finally{
+      button.disabled=false;
+    }
   };
+
+  const editPanel=document.getElementById("editPanel");
+  const editForm=document.getElementById("editForm");
+  const editVariants=document.getElementById("editVariants");
+
+  function addEditVariant(v={}){
+    const box=document.createElement("div");
+    box.className="variant";
+    box.dataset.variantId=v.variant_id||"";
+
+    box.innerHTML=
+      '<h3>Variant <span class="variantSku"></span></h3>'+
+      '<div class="grid">'+
+      '<label>Size *<input class="size" required maxlength="40"></label>'+
+      '<label>Colour *<input class="colour" required maxlength="50"></label>'+
+      '<label>Selling Price (LKR) *<input class="selling" type="number" min="1" required></label>'+
+      '<label>Cost Price (LKR)<input class="cost" type="number" min="0"></label>'+
+      '</div>'+
+      '<label><input class="active" type="checkbox" style="width:auto"> Active variant</label>'+
+      '<button type="button" class="remove">Deactivate variant</button>';
+
+    box.querySelector(".size").value=v.size||"";
+    box.querySelector(".colour").value=v.colour||"";
+    box.querySelector(".selling").value=v.selling_price_lkr||"";
+    box.querySelector(".cost").value=v.cost_price_lkr??"";
+    box.querySelector(".active").checked=v.is_active===undefined?true:!!v.is_active;
+    box.querySelector(".variantSku").textContent=v.sku||"New variant";
+
+    box.querySelector(".remove").onclick=()=>{
+      if(!confirm("Deactivate this variant? Its inventory and order history will be retained."))return;
+      box.querySelector(".active").checked=false;
+    };
+
+    editVariants.appendChild(box);
+  }
+
+  document.getElementById("addEditVariant").onclick=()=>addEditVariant();
+
+  async function editProduct(id){
+    editPanel.style.display="block";
+    document.getElementById("editInstructions").style.display="none";
+    document.getElementById("editMessage").textContent="Loading product...";
+    editVariants.innerHTML="";
+
+    try{
+      const r=await fetch("/api/admin/products/details?id="+id);
+      const data=await r.json();
+      if(!r.ok)throw new Error(data.error||"Unable to load product.");
+
+      editForm.elements.product_id.value=data.product.product_id;
+      editForm.elements.product_name.value=data.product.product_name;
+      editForm.elements.category.value=data.product.category;
+      editForm.elements.brand.value=data.product.brand||"";
+      editForm.elements.image_url.value=data.product.image_url||"";
+      editForm.elements.description.value=data.product.description||"";
+
+      data.variants.forEach(v=>addEditVariant(v));
+      document.getElementById("editMessage").textContent="";
+      editPanel.scrollIntoView({behavior:"smooth"});
+    }catch(err){
+      document.getElementById("editMessage").textContent=err.message;
+    }
+  }
+
+  function closeEdit(){
+    editPanel.style.display="none";
+    document.getElementById("editInstructions").style.display="block";
+  }
+
+  editForm.onsubmit=async e=>{
+    e.preventDefault();
+    const button=document.getElementById("editSaveButton");
+    const msg=document.getElementById("editMessage");
+    button.disabled=true;
+    msg.textContent="Saving changes...";
+
+    const variants=[...editVariants.children].map(b=>({
+      variant_id:b.dataset.variantId?Number(b.dataset.variantId):null,
+      size:b.querySelector(".size").value.trim(),
+      colour:b.querySelector(".colour").value.trim(),
+      selling_price_lkr:Number(b.querySelector(".selling").value),
+      cost_price_lkr:b.querySelector(".cost").value===""?null:Number(b.querySelector(".cost").value),
+      is_active:b.querySelector(".active").checked
+    }));
+
+    const data={
+      product_id:Number(editForm.elements.product_id.value),
+      product_name:editForm.elements.product_name.value.trim(),
+      category:editForm.elements.category.value.trim(),
+      brand:editForm.elements.brand.value.trim(),
+      image_url:editForm.elements.image_url.value.trim(),
+      description:editForm.elements.description.value.trim(),
+      variants
+    };
+
+    try{
+      const r=await fetch("/api/admin/products/update",{
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify(data)
+      });
+      const result=await r.json();
+      if(!r.ok)throw new Error(result.error||"Unable to update product.");
+      msg.textContent="Product updated successfully.";
+      setTimeout(()=>location.reload(),1000);
+    }catch(err){
+      msg.textContent=err.message;
+    }finally{
+      button.disabled=false;
+    }
+  };
+
+  async function changeProductStatus(id,status){
+    const action=status?"reactivate":"deactivate";
+    if(!confirm("Are you sure you want to "+action+" this product?"))return;
+
+    try{
+      const r=await fetch("/api/admin/products/status",{
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({product_id:id,is_active:status})
+      });
+      const result=await r.json();
+      if(!r.ok)throw new Error(result.error||"Unable to update product status.");
+      location.reload();
+    }catch(err){
+      alert(err.message);
+    }
+  }
   </script></body></html>`;
 }
 
@@ -368,15 +576,12 @@ function ordersPage(orders, items) {
   const itemsByOrder = new Map();
 
   for (const item of items) {
-    if (!itemsByOrder.has(item.order_id)) {
-      itemsByOrder.set(item.order_id, []);
-    }
+    if (!itemsByOrder.has(item.order_id)) itemsByOrder.set(item.order_id, []);
     itemsByOrder.get(item.order_id).push(item);
   }
 
   const rows = orders.map(o => {
     const orderItems = itemsByOrder.get(o.order_id) || [];
-
     const itemRows = orderItems.map(item => `
       <tr>
         <td>${escapeHtml(item.product_name)}</td>
@@ -386,8 +591,7 @@ function ordersPage(orders, items) {
         <td>${item.quantity}</td>
         <td>${money(item.unit_price_lkr)}</td>
         <td>${money(item.line_total_lkr)}</td>
-      </tr>
-    `).join("");
+      </tr>`).join("");
 
     return `
       <tr>
@@ -401,7 +605,6 @@ function ordersPage(orders, items) {
         <td>${escapeHtml(o.created_at)}</td>
         <td><button type="button" class="secondary" onclick="toggleDetails(${o.order_id})">View details</button></td>
       </tr>
-
       <tr id="details-${o.order_id}" style="display:none">
         <td colspan="9">
           <div class="order-details">
@@ -412,42 +615,29 @@ function ordersPage(orders, items) {
             <p><strong>Subtotal:</strong> ${money(o.subtotal_lkr)}</p>
             <p><strong>Delivery fee:</strong> ${money(o.delivery_fee_lkr)}</p>
             <p><strong>Total:</strong> ${money(o.total_lkr)}</p>
-
             <h4>Purchased items</h4>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr><th>Product</th><th>SKU</th><th>Size</th><th>Colour</th><th>Quantity</th><th>Unit price</th><th>Line total</th></tr>
-                </thead>
-                <tbody>${itemRows || '<tr><td colspan="7">No order items found.</td></tr>'}</tbody>
-              </table>
-            </div>
-
+            <div class="table-wrap"><table>
+              <thead><tr><th>Product</th><th>SKU</th><th>Size</th><th>Colour</th><th>Quantity</th><th>Unit price</th><th>Line total</th></tr></thead>
+              <tbody>${itemRows || '<tr><td colspan="7">No order items found.</td></tr>'}</tbody>
+            </table></div>
             <h4>Update order</h4>
             <div class="grid">
-              <label>Order status
-                <select id="order-status-${o.order_id}">
-                  ${["pending","confirmed","processing","shipped","delivered","cancelled"].map(status =>
-                    `<option value="${status}" ${o.order_status === status ? "selected" : ""}>${status.charAt(0).toUpperCase() + status.slice(1)}</option>`
-                  ).join("")}
-                </select>
-              </label>
-
-              <label>Payment status
-                <select id="payment-status-${o.order_id}">
-                  ${["pending","paid","failed","refunded"].map(status =>
-                    `<option value="${status}" ${o.payment_status === status ? "selected" : ""}>${status.charAt(0).toUpperCase() + status.slice(1)}</option>`
-                  ).join("")}
-                </select>
-              </label>
+              <label>Order status<select id="order-status-${o.order_id}">
+                ${["pending","confirmed","processing","shipped","delivered","cancelled"].map(status =>
+                  `<option value="${status}" ${o.order_status === status ? "selected" : ""}>${status.charAt(0).toUpperCase() + status.slice(1)}</option>`
+                ).join("")}
+              </select></label>
+              <label>Payment status<select id="payment-status-${o.order_id}">
+                ${["pending","paid","failed","refunded"].map(status =>
+                  `<option value="${status}" ${o.payment_status === status ? "selected" : ""}>${status.charAt(0).toUpperCase() + status.slice(1)}</option>`
+                ).join("")}
+              </select></label>
             </div>
-
             <button type="button" onclick="updateOrder(${o.order_id})">Save changes</button>
             <p id="order-message-${o.order_id}" role="status"></p>
           </div>
         </td>
-      </tr>
-    `;
+      </tr>`;
   }).join("");
 
   return `<!DOCTYPE html><html><head><meta charset="UTF-8">
@@ -459,18 +649,15 @@ function ordersPage(orders, items) {
   .order-details h4{margin-top:25px}
   .order-details p{font-size:14px;line-height:1.5}
   .order-details button{margin-top:8px}
-  </style></head>
-  <body><div class="layout">${sidebar("orders")}<main class="main">
+  </style></head><body><div class="layout">
+  ${sidebar("orders")}<main class="main">
   <h1>Customer Orders</h1>
   <p class="subtitle">View customer details, purchased items and manage order progress.</p>
   <section class="panel"><div class="table-wrap"><table>
-  <thead><tr>
-    <th>Order</th><th>Customer</th><th>Phone</th><th>Payment method</th>
-    <th>Payment status</th><th>Order status</th><th>Total</th><th>Date</th><th>Details</th>
-  </tr></thead>
+  <thead><tr><th>Order</th><th>Customer</th><th>Phone</th><th>Payment method</th>
+  <th>Payment status</th><th>Order status</th><th>Total</th><th>Date</th><th>Details</th></tr></thead>
   <tbody>${rows || '<tr><td colspan="9">No orders received yet.</td></tr>'}</tbody>
-  </table></div></section>
-  </main></div>
+  </table></div></section></main></div>
   <script>
   function toggleDetails(id){
     const row=document.getElementById("details-"+id);
@@ -483,27 +670,18 @@ function ordersPage(orders, items) {
     const orderStatus=document.getElementById("order-status-"+id).value;
     const paymentStatus=document.getElementById("payment-status-"+id).value;
 
-    if(orderStatus==="cancelled" && !confirm("Cancel this order and restore its sold stock?")){
-      return;
-    }
+    if(orderStatus==="cancelled" && !confirm("Cancel this order and restore its sold stock?"))return;
 
     button.disabled=true;
     message.textContent="Updating order...";
 
     try{
       const response=await fetch("/api/admin/orders/update",{
-        method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({
-          order_id:id,
-          order_status:orderStatus,
-          payment_status:paymentStatus
-        })
+        method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({order_id:id,order_status:orderStatus,payment_status:paymentStatus})
       });
-
       const result=await response.json();
       if(!response.ok)throw new Error(result.error||"Unable to update order.");
-
       message.textContent=result.message||"Order updated successfully.";
       setTimeout(()=>location.reload(),1000);
     }catch(error){
@@ -558,8 +736,7 @@ footer{padding:30px;text-align:center;color:var(--muted)}
 </style></head><body>
 <header><a href="/shop" class="logo">FASHION STORE</a><a href="#cart">MY CART 🛍</a></header>
 <section class="hero"><h1>Find your style.</h1>
-<p>Discover your next favourite pieces in our clothing collection.</p>
-</section>
+<p>Discover your next favourite pieces in our clothing collection.</p></section>
 <main><h2>Our Collection</h2><p id="loading">Loading products...</p>
 <div class="products" id="products"></div>
 <section class="cart" id="cart"><h2>Your Shopping Cart</h2>
@@ -584,9 +761,11 @@ const productArea=document.getElementById("products");
 const cartArea=document.getElementById("cartItems");
 const totalArea=document.getElementById("cartTotal");
 const message=document.getElementById("message");
+
 function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function money(v){return "LKR "+Number(v||0).toLocaleString("en-LK");}
 function saveCart(){localStorage.setItem("fashion_cart",JSON.stringify(cart));}
+
 function drawProducts(){
   document.getElementById("loading").style.display="none";
   if(!products.length){productArea.innerHTML="<p>Our collection is being prepared. Please check again soon.</p>";return;}
@@ -603,6 +782,7 @@ function drawProducts(){
       '<p>Currently out of stock</p>')+'</div></article>';
   }).join("");
 }
+
 function addToCart(productId){
   const select=document.getElementById("variant-"+productId);
   if(!select)return;
@@ -615,13 +795,17 @@ function addToCart(productId){
   cart[id]={variant_id:variant.variant_id,quantity:existing+1};
   saveCart();drawCart();
 }
+
 function drawCart(){
   const entries=Object.values(cart);
   if(!entries.length){cartArea.textContent="Your cart is empty.";totalArea.textContent="Total: LKR 0";return;}
   let total=0;
   cartArea.innerHTML=entries.map(item=>{
     let v=null,p=null;
-    for(const product of products){const found=product.variants.find(x=>x.variant_id===item.variant_id);if(found){v=found;p=product;break;}}
+    for(const product of products){
+      const found=product.variants.find(x=>x.variant_id===item.variant_id);
+      if(found){v=found;p=product;break;}
+    }
     if(!v)return "";
     const line=v.selling_price_lkr*item.quantity;total+=line;
     return '<div class="cart-row"><div><strong>'+esc(p.product_name)+'</strong><br>'+
@@ -630,7 +814,9 @@ function drawCart(){
   }).join("");
   totalArea.textContent="Total: "+money(total);
 }
+
 function removeItem(id){delete cart[id];saveCart();drawCart();}
+
 async function loadProducts(){
   try{
     const r=await fetch("/api/shop/products");
@@ -638,6 +824,7 @@ async function loadProducts(){
     products=await r.json();drawProducts();drawCart();
   }catch(e){document.getElementById("loading").textContent=e.message;}
 }
+
 document.getElementById("checkoutForm").onsubmit=async e=>{
   e.preventDefault();
   if(!Object.keys(cart).length){message.textContent="Your cart is empty.";return;}
@@ -652,7 +839,9 @@ document.getElementById("checkoutForm").onsubmit=async e=>{
     items:Object.values(cart)
   };
   try{
-    const r=await fetch("/api/shop/checkout",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+    const r=await fetch("/api/shop/checkout",{
+      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)
+    });
     const result=await r.json();
     if(!r.ok)throw new Error(result.error||"Unable to place your order.");
     cart={};saveCart();
@@ -664,6 +853,7 @@ document.getElementById("checkoutForm").onsubmit=async e=>{
   }catch(err){message.textContent=err.message;}
   finally{button.disabled=false;}
 };
+
 loadProducts();
 </script></body></html>`;
 
@@ -680,21 +870,28 @@ function validateProduct(data) {
   if (data.image_url) {
     try {
       if (new URL(data.image_url).protocol !== "https:") return "Image URLs must use HTTPS.";
-    } catch { return "Enter a valid image URL."; }
+    } catch {
+      return "Enter a valid image URL.";
+    }
   }
 
-  if (!Array.isArray(data.variants) || data.variants.length < 1 || data.variants.length > 50) return "Add between 1 and 50 product variants.";
+  if (!Array.isArray(data.variants) || data.variants.length < 1 || data.variants.length > 50) {
+    return "Add between 1 and 50 product variants.";
+  }
 
   const combinations = new Set();
+
   for (const v of data.variants) {
     if (!v || typeof v.size !== "string" || !v.size.trim() || v.size.length > 40) return "Every variant needs a valid size.";
     if (typeof v.colour !== "string" || !v.colour.trim() || v.colour.length > 50) return "Every variant needs a valid colour.";
     if (!Number.isSafeInteger(v.selling_price_lkr) || v.selling_price_lkr <= 0) return "Selling prices must be positive whole numbers.";
     if (v.cost_price_lkr !== null && (!Number.isSafeInteger(v.cost_price_lkr) || v.cost_price_lkr < 0)) return "Cost prices must be zero or positive whole numbers.";
+
     const key = v.size.trim().toLowerCase() + "|" + v.colour.trim().toLowerCase();
     if (combinations.has(key)) return "Duplicate size and colour combination.";
     combinations.add(key);
   }
+
   return null;
 }
 
@@ -743,6 +940,7 @@ export default {
         `).all();
 
         const grouped = new Map();
+
         for (const row of result.results) {
           if (!grouped.has(row.product_id)) {
             grouped.set(row.product_id, {
@@ -754,6 +952,7 @@ export default {
               variants: []
             });
           }
+
           grouped.get(row.product_id).variants.push({
             variant_id: row.variant_id,
             sku: row.sku,
@@ -763,6 +962,7 @@ export default {
             good_stock: row.good_stock
           });
         }
+
         return Response.json([...grouped.values()], {
           headers: { "Cache-Control": "no-store" }
         });
@@ -779,8 +979,11 @@ export default {
       }
 
       let data;
-      try { data = await request.json(); }
-      catch { return Response.json({ error: "Invalid checkout information." }, { status: 400 }); }
+      try {
+        data = await request.json();
+      } catch {
+        return Response.json({ error: "Invalid checkout information." }, { status: 400 });
+      }
 
       if (!data || typeof data !== "object" || Array.isArray(data)) {
         return Response.json({ error: "Invalid checkout information." }, { status: 400 });
@@ -803,6 +1006,7 @@ export default {
       }
 
       const quantities = new Map();
+
       for (const item of data.items) {
         if (!item || !Number.isSafeInteger(item.variant_id) || item.variant_id <= 0 ||
             !Number.isSafeInteger(item.quantity) || item.quantity <= 0 || item.quantity > MAX_ORDER_QUANTITY) {
@@ -836,6 +1040,7 @@ export default {
           if (!variant) {
             return Response.json({ error: "One of the products in your cart is no longer available." }, { status: 400 });
           }
+
           if (variant.good_stock < quantity) {
             return Response.json({
               error: `Not enough stock for ${variant.product_name} (${variant.size} / ${variant.colour}). Available: ${variant.good_stock}.`
@@ -851,7 +1056,7 @@ export default {
           return Response.json({ error: "Invalid order total." }, { status: 400 });
         }
 
-        // Delivery fee is not included yet; configure it before public launch.
+        // Configure delivery fee before public launch.
         const deliveryFee = 0;
         const total = subtotal + deliveryFee;
 
@@ -914,19 +1119,25 @@ export default {
       } catch (error) {
         console.error("Checkout error:", error);
         const message = String(error?.message || "");
+
         if (message.includes("INSUFFICIENT_GOOD_STOCK")) {
           return Response.json({ error: "Stock has just changed. Please refresh your cart and try again." }, { status: 409 });
         }
+
         return Response.json({ error: "We could not complete your order. Please try again." }, { status: 500 });
       }
     }
 
     // Database test
     if (path === "/api/test-db") {
-      if (!await verifySession(request, env.SESSION_SECRET)) return new Response("Unauthorized", { status: 401 });
+      if (!await verifySession(request, env.SESSION_SECRET)) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+
       const result = await env.DB.prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
       ).all();
+
       return Response.json({ success: true, tables: result.results });
     }
 
@@ -940,6 +1151,7 @@ export default {
       if (!isSameOrigin(request, url)) return new Response("Invalid request origin", { status: 403 });
 
       const ip = getClientIp(request);
+
       await env.DB.prepare(
         "DELETE FROM admin_login_attempts WHERE window_started_at < ?"
       ).bind(Date.now() - 24 * 60 * 60 * 1000).run();
@@ -949,17 +1161,23 @@ export default {
       }
 
       let form;
-      try { form = await request.formData(); }
-      catch { return new Response("Invalid form submission", { status: 400 }); }
+      try {
+        form = await request.formData();
+      } catch {
+        return new Response("Invalid form submission", { status: 400 });
+      }
 
       const password = form.get("password");
+
       if (typeof password !== "string" || password.length > 256 || password !== env.ADMIN_PASSWORD) {
         await recordFailedLogin(env, ip);
         return new Response("Incorrect password", { status: 401 });
       }
 
       await clearLoginAttempts(env, ip);
+
       const session = await createSession(env.SESSION_SECRET);
+
       return new Response(null, {
         status: 303,
         headers: {
@@ -973,6 +1191,7 @@ export default {
     // Admin logout
     if (path === "/api/admin/logout" && request.method === "POST") {
       if (!isSameOrigin(request, url)) return new Response("Invalid request origin", { status: 403 });
+
       return new Response(null, {
         status: 303,
         headers: {
@@ -989,20 +1208,27 @@ export default {
       if (!isSameOrigin(request, url)) return Response.json({ error: "Invalid request origin." }, { status: 403 });
 
       let data;
-      try { data = await request.json(); }
-      catch { return Response.json({ error: "Invalid JSON data." }, { status: 400 }); }
+      try {
+        data = await request.json();
+      } catch {
+        return Response.json({ error: "Invalid JSON data." }, { status: 400 });
+      }
 
       const validationError = validateProduct(data);
       if (validationError) return Response.json({ error: validationError }, { status: 400 });
 
       let productId;
+
       try {
         const result = await env.DB.prepare(`
           INSERT INTO products (product_name, description, category, brand, image_url, is_active)
           VALUES (?, ?, ?, ?, ?, 1)
         `).bind(
-          data.product_name.trim(), data.description.trim(), data.category.trim(),
-          data.brand.trim(), data.image_url.trim()
+          data.product_name.trim(),
+          data.description.trim(),
+          data.category.trim(),
+          data.brand.trim(),
+          data.image_url.trim()
         ).run();
 
         productId = result.meta.last_row_id;
@@ -1010,39 +1236,316 @@ export default {
 
         const statements = data.variants.map((v, i) => {
           const sku = "IK-" + String(productId).padStart(4, "0") + "-" + String(i + 1).padStart(3, "0");
+
           return env.DB.prepare(`
             INSERT INTO product_variants
               (product_id, sku, size, colour, selling_price_lkr, cost_price_lkr, is_active)
             VALUES (?, ?, ?, ?, ?, ?, 1)
-          `).bind(productId, sku, v.size.trim(), v.colour.trim(), v.selling_price_lkr, v.cost_price_lkr);
+          `).bind(
+            productId, sku, v.size.trim(), v.colour.trim(),
+            v.selling_price_lkr, v.cost_price_lkr
+          );
         });
 
         await env.DB.batch(statements);
+
         return Response.json({
-          success: true, product_id: productId,
-          skus: data.variants.map((v, i) => "IK-" + String(productId).padStart(4, "0") + "-" + String(i + 1).padStart(3, "0"))
+          success: true,
+          product_id: productId,
+          skus: data.variants.map((v, i) =>
+            "IK-" + String(productId).padStart(4, "0") + "-" + String(i + 1).padStart(3, "0")
+          )
         });
       } catch (error) {
         console.error("Product save failed:", error);
+
         if (productId) {
           await env.DB.prepare("DELETE FROM product_variants WHERE product_id = ?").bind(productId).run();
           await env.DB.prepare("DELETE FROM products WHERE product_id = ?").bind(productId).run();
         }
+
         return Response.json({ error: "The product could not be saved. Please try again." }, { status: 500 });
+      }
+    }
+
+    // -------------------- PRODUCT DETAILS API --------------------
+
+    if (path === "/api/admin/products/details" && request.method === "GET") {
+      if (!await verifySession(request, env.SESSION_SECRET)) {
+        return Response.json({ error: "Unauthorized." }, { status: 401 });
+      }
+
+      const id = Number(url.searchParams.get("id"));
+
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        return Response.json({ error: "Invalid product ID." }, { status: 400 });
+      }
+
+      try {
+        const product = await env.DB.prepare(`
+          SELECT product_id, product_name, description, category,
+                 brand, image_url, is_active
+          FROM products
+          WHERE product_id = ?
+        `).bind(id).first();
+
+        if (!product) {
+          return Response.json({ error: "Product not found." }, { status: 404 });
+        }
+
+        const variants = await env.DB.prepare(`
+          SELECT
+            v.variant_id, v.sku, v.size, v.colour,
+            v.selling_price_lkr, v.cost_price_lkr, v.is_active,
+            COALESCE(SUM(m.good_change), 0) AS good_stock,
+            COALESCE(SUM(m.damaged_change), 0) AS damaged_stock
+          FROM product_variants v
+          LEFT JOIN inventory_movements m ON m.variant_id = v.variant_id
+          WHERE v.product_id = ?
+          GROUP BY v.variant_id
+          ORDER BY v.variant_id
+        `).bind(id).all();
+
+        return Response.json({
+          product,
+          variants: variants.results
+        }, {
+          headers: { "Cache-Control": "no-store" }
+        });
+      } catch (error) {
+        console.error("Product details error:", error);
+        return Response.json({ error: "Unable to load product details." }, { status: 500 });
+      }
+    }
+
+    // -------------------- UPDATE PRODUCT API --------------------
+
+    if (path === "/api/admin/products/update" && request.method === "POST") {
+      if (!await verifySession(request, env.SESSION_SECRET)) {
+        return Response.json({ error: "Unauthorized." }, { status: 401 });
+      }
+
+      if (!isSameOrigin(request, url)) {
+        return Response.json({ error: "Invalid request origin." }, { status: 403 });
+      }
+
+      try {
+        const data = await request.json();
+        const id = Number(data.product_id);
+
+        if (!Number.isSafeInteger(id) || id <= 0) {
+          return Response.json({ error: "Invalid product ID." }, { status: 400 });
+        }
+
+        if (!Array.isArray(data.variants) || data.variants.length < 1 || data.variants.length > 50) {
+          return Response.json({ error: "Add between 1 and 50 variants." }, { status: 400 });
+        }
+
+        const normalizedVariants = data.variants.map(v => ({
+          size: v.size,
+          colour: v.colour,
+          selling_price_lkr: v.selling_price_lkr,
+          cost_price_lkr: v.cost_price_lkr
+        }));
+
+        const validationError = validateProduct({
+          product_name: data.product_name,
+          category: data.category,
+          brand: data.brand,
+          description: data.description,
+          image_url: data.image_url,
+          variants: normalizedVariants
+        });
+
+        if (validationError) {
+          return Response.json({ error: validationError }, { status: 400 });
+        }
+
+        for (const v of data.variants) {
+          if (v.is_active !== undefined && typeof v.is_active !== "boolean") {
+            return Response.json({ error: "Invalid variant status." }, { status: 400 });
+          }
+
+          if (v.variant_id !== null && v.variant_id !== undefined &&
+              (!Number.isSafeInteger(Number(v.variant_id)) || Number(v.variant_id) <= 0)) {
+            return Response.json({ error: "Invalid variant ID." }, { status: 400 });
+          }
+        }
+
+        const product = await env.DB.prepare(
+          "SELECT product_id FROM products WHERE product_id = ?"
+        ).bind(id).first();
+
+        if (!product) {
+          return Response.json({ error: "Product not found." }, { status: 404 });
+        }
+
+        const existingResult = await env.DB.prepare(`
+          SELECT variant_id, sku
+          FROM product_variants
+          WHERE product_id = ?
+        `).bind(id).all();
+
+        const existing = existingResult.results;
+        const existingIds = new Set(existing.map(v => Number(v.variant_id)));
+        const submittedIds = new Set();
+
+        for (const v of data.variants) {
+          if (v.variant_id !== null && v.variant_id !== undefined) {
+            const variantId = Number(v.variant_id);
+
+            if (!existingIds.has(variantId) || submittedIds.has(variantId)) {
+              return Response.json({
+                error: "A submitted variant does not belong to this product."
+              }, { status: 400 });
+            }
+
+            submittedIds.add(variantId);
+          }
+        }
+
+        let nextSkuNumber = Math.max(
+          0,
+          ...existing.map(v => {
+            const parts = String(v.sku).split("-");
+            return Number(parts[parts.length - 1]) || 0;
+          })
+        ) + 1;
+
+        const statements = [];
+
+        statements.push(env.DB.prepare(`
+          UPDATE products
+          SET product_name = ?,
+              description = ?,
+              category = ?,
+              brand = ?,
+              image_url = ?
+          WHERE product_id = ?
+        `).bind(
+          data.product_name.trim(),
+          data.description || "",
+          data.category.trim(),
+          data.brand || "",
+          data.image_url || "",
+          id
+        ));
+
+        for (const v of data.variants) {
+          if (v.variant_id !== null && v.variant_id !== undefined) {
+            statements.push(env.DB.prepare(`
+              UPDATE product_variants
+              SET size = ?,
+                  colour = ?,
+                  selling_price_lkr = ?,
+                  cost_price_lkr = ?,
+                  is_active = ?
+              WHERE variant_id = ? AND product_id = ?
+            `).bind(
+              v.size.trim(),
+              v.colour.trim(),
+              Number(v.selling_price_lkr),
+              v.cost_price_lkr === null || v.cost_price_lkr === "" ? null : Number(v.cost_price_lkr),
+              v.is_active === false ? 0 : 1,
+              Number(v.variant_id),
+              id
+            ));
+          } else {
+            const sku = "IK-" +
+              String(id).padStart(4, "0") + "-" +
+              String(nextSkuNumber++).padStart(3, "0");
+
+            statements.push(env.DB.prepare(`
+              INSERT INTO product_variants
+                (product_id, sku, size, colour, selling_price_lkr,
+                 cost_price_lkr, is_active)
+              VALUES (?, ?, ?, ?, ?, ?, 1)
+            `).bind(
+              id,
+              sku,
+              v.size.trim(),
+              v.colour.trim(),
+              Number(v.selling_price_lkr),
+              v.cost_price_lkr === null || v.cost_price_lkr === "" ? null : Number(v.cost_price_lkr)
+            ));
+          }
+        }
+
+        // Omitted old variants are deactivated, never deleted.
+        for (const oldVariant of existing) {
+          if (!submittedIds.has(Number(oldVariant.variant_id))) {
+            statements.push(env.DB.prepare(`
+              UPDATE product_variants
+              SET is_active = 0
+              WHERE variant_id = ? AND product_id = ?
+            `).bind(oldVariant.variant_id, id));
+          }
+        }
+
+        await env.DB.batch(statements);
+
+        return Response.json({ success: true });
+      } catch (error) {
+        console.error("Product update error:", error);
+        return Response.json({
+          error: error.message || "Unable to update product."
+        }, { status: 400 });
+      }
+    }
+
+    // -------------------- PRODUCT STATUS API --------------------
+
+    if (path === "/api/admin/products/status" && request.method === "POST") {
+      if (!await verifySession(request, env.SESSION_SECRET)) {
+        return Response.json({ error: "Unauthorized." }, { status: 401 });
+      }
+
+      if (!isSameOrigin(request, url)) {
+        return Response.json({ error: "Invalid request origin." }, { status: 403 });
+      }
+
+      try {
+        const data = await request.json();
+        const id = Number(data.product_id);
+
+        if (!Number.isSafeInteger(id) || id <= 0 ||
+            (data.is_active !== 0 && data.is_active !== 1)) {
+          return Response.json({ error: "Invalid product status details." }, { status: 400 });
+        }
+
+        const result = await env.DB.prepare(`
+          UPDATE products
+          SET is_active = ?
+          WHERE product_id = ?
+        `).bind(data.is_active, id).run();
+
+        if (!result.meta.changes) {
+          return Response.json({ error: "Product not found." }, { status: 404 });
+        }
+
+        return Response.json({ success: true });
+      } catch (error) {
+        console.error("Product status error:", error);
+        return Response.json({ error: "Unable to update product status." }, { status: 400 });
       }
     }
 
     // Products admin page
     if (path === "/admin/products" && request.method === "GET") {
-      if (!await verifySession(request, env.SESSION_SECRET)) return Response.redirect(`${url.origin}/admin/login`, 303);
+      if (!await verifySession(request, env.SESSION_SECRET)) {
+        return Response.redirect(`${url.origin}/admin/login`, 303);
+      }
+
       try {
         const result = await env.DB.prepare(`
           SELECT p.product_id, p.product_name, p.category, p.brand, p.is_active,
             COUNT(v.variant_id) AS variant_count
-          FROM products p LEFT JOIN product_variants v ON p.product_id = v.product_id
+          FROM products p
+          LEFT JOIN product_variants v ON p.product_id = v.product_id
           GROUP BY p.product_id, p.product_name, p.category, p.brand, p.is_active
           ORDER BY p.product_id DESC
         `).all();
+
         return new Response(productsPage(result.results), { headers: pageHeaders() });
       } catch (error) {
         console.error(error);
@@ -1050,18 +1553,35 @@ export default {
       }
     }
 
-    // Inventory movement API
+    // -------------------- INVENTORY MOVEMENT API --------------------
+
     if (path === "/api/admin/inventory/movements" && request.method === "POST") {
-      if (!await verifySession(request, env.SESSION_SECRET)) return Response.json({ error: "Unauthorized." }, { status: 401 });
-      if (!isSameOrigin(request, url)) return Response.json({ error: "Invalid request origin." }, { status: 403 });
+      if (!await verifySession(request, env.SESSION_SECRET)) {
+        return Response.json({ error: "Unauthorized." }, { status: 401 });
+      }
+
+      if (!isSameOrigin(request, url)) {
+        return Response.json({ error: "Invalid request origin." }, { status: 403 });
+      }
 
       let data;
-      try { data = await request.json(); }
-      catch { return Response.json({ error: "Invalid JSON data." }, { status: 400 }); }
+      try {
+        data = await request.json();
+      } catch {
+        return Response.json({ error: "Invalid JSON data." }, { status: 400 });
+      }
 
-      if (!data || !Number.isSafeInteger(data.variant_id) || data.variant_id <= 0) return Response.json({ error: "Select a valid product variant." }, { status: 400 });
-      if (!Number.isSafeInteger(data.quantity) || data.quantity <= 0 || data.quantity > 1000000) return Response.json({ error: "Enter a valid quantity." }, { status: 400 });
-      if (typeof data.reference_note !== "string" || data.reference_note.length > 250) return Response.json({ error: "The note must be 250 characters or fewer." }, { status: 400 });
+      if (!data || !Number.isSafeInteger(data.variant_id) || data.variant_id <= 0) {
+        return Response.json({ error: "Select a valid product variant." }, { status: 400 });
+      }
+
+      if (!Number.isSafeInteger(data.quantity) || data.quantity <= 0 || data.quantity > 1000000) {
+        return Response.json({ error: "Enter a valid quantity." }, { status: 400 });
+      }
+
+      if (typeof data.reference_note !== "string" || data.reference_note.length > 250) {
+        return Response.json({ error: "The note must be 250 characters or fewer." }, { status: 400 });
+      }
 
       const changes = calculateMovement(data.movement_type, data.quantity);
       if (!changes) return Response.json({ error: "Select a valid stock movement type." }, { status: 400 });
@@ -1070,6 +1590,7 @@ export default {
         const variant = await env.DB.prepare(
           "SELECT variant_id FROM product_variants WHERE variant_id = ? AND is_active = 1"
         ).bind(data.variant_id).first();
+
         if (!variant) return Response.json({ error: "Product variant not found." }, { status: 404 });
 
         const current = await env.DB.prepare(`
@@ -1078,47 +1599,68 @@ export default {
           FROM inventory_movements WHERE variant_id = ?
         `).bind(data.variant_id).first();
 
-        if (current.good_stock + changes.good < 0) return Response.json({ error: "Not enough good stock." }, { status: 400 });
-        if (current.damaged_stock + changes.damaged < 0) return Response.json({ error: "Not enough damaged stock." }, { status: 400 });
+        if (current.good_stock + changes.good < 0) {
+          return Response.json({ error: "Not enough good stock." }, { status: 400 });
+        }
+
+        if (current.damaged_stock + changes.damaged < 0) {
+          return Response.json({ error: "Not enough damaged stock." }, { status: 400 });
+        }
 
         await env.DB.prepare(`
-          INSERT INTO inventory_movements (variant_id, movement_type, good_change, damaged_change, reference_note)
+          INSERT INTO inventory_movements
+            (variant_id, movement_type, good_change, damaged_change, reference_note)
           VALUES (?, ?, ?, ?, ?)
-        `).bind(data.variant_id, data.movement_type, changes.good, changes.damaged, data.reference_note.trim() || null).run();
+        `).bind(
+          data.variant_id,
+          data.movement_type,
+          changes.good,
+          changes.damaged,
+          data.reference_note.trim() || null
+        ).run();
 
         return Response.json({ success: true, message: "Stock movement saved." });
       } catch (error) {
         console.error("Inventory movement error:", error);
+
         if (String(error?.message || "").includes("INSUFFICIENT_")) {
           return Response.json({ error: "Stock has changed. Refresh the page and try again." }, { status: 409 });
         }
+
         return Response.json({ error: "Unable to update stock." }, { status: 500 });
       }
     }
 
     // Inventory page
     if (path === "/admin/inventory" && request.method === "GET") {
-      if (!await verifySession(request, env.SESSION_SECRET)) return Response.redirect(`${url.origin}/admin/login`, 303);
+      if (!await verifySession(request, env.SESSION_SECRET)) {
+        return Response.redirect(`${url.origin}/admin/login`, 303);
+      }
+
       try {
         const [variants, history] = await Promise.all([
           env.DB.prepare(`
             SELECT v.variant_id, v.sku, v.size, v.colour, v.selling_price_lkr, p.product_name,
               COALESCE(SUM(m.good_change),0) AS good_stock,
               COALESCE(SUM(m.damaged_change),0) AS damaged_stock
-            FROM product_variants v JOIN products p ON p.product_id = v.product_id
+            FROM product_variants v
+            JOIN products p ON p.product_id = v.product_id
             LEFT JOIN inventory_movements m ON m.variant_id = v.variant_id
             WHERE v.is_active = 1 AND p.is_active = 1
             GROUP BY v.variant_id, v.sku, v.size, v.colour, v.selling_price_lkr, p.product_name
             ORDER BY p.product_name, v.size, v.colour
           `).all(),
+
           env.DB.prepare(`
             SELECT m.movement_type, m.good_change, m.damaged_change, m.reference_note, m.created_at,
               v.sku, p.product_name
-            FROM inventory_movements m JOIN product_variants v ON v.variant_id = m.variant_id
+            FROM inventory_movements m
+            JOIN product_variants v ON v.variant_id = m.variant_id
             JOIN products p ON p.product_id = v.product_id
             ORDER BY m.movement_id DESC LIMIT 100
           `).all()
         ]);
+
         return new Response(inventoryPage(variants.results, history.results), { headers: pageHeaders() });
       } catch (error) {
         console.error(error);
@@ -1277,7 +1819,10 @@ export default {
 
     // Dashboard
     if (path === "/admin" && request.method === "GET") {
-      if (!await verifySession(request, env.SESSION_SECRET)) return Response.redirect(`${url.origin}/admin/login`, 303);
+      if (!await verifySession(request, env.SESSION_SECRET)) {
+        return Response.redirect(`${url.origin}/admin/login`, 303);
+      }
+
       try {
         const [products, variants, orders, orderValue] = await Promise.all([
           env.DB.prepare("SELECT COUNT(*) AS total FROM products WHERE is_active = 1").first(),
@@ -1285,9 +1830,12 @@ export default {
           env.DB.prepare("SELECT COUNT(*) AS total FROM orders").first(),
           env.DB.prepare("SELECT COALESCE(SUM(total_lkr),0) AS total FROM orders").first()
         ]);
+
         return new Response(dashboardPage({
-          products: products.total, variants: variants.total,
-          orders: orders.total, orderValue: orderValue.total
+          products: products.total,
+          variants: variants.total,
+          orders: orders.total,
+          orderValue: orderValue.total
         }), { headers: pageHeaders() });
       } catch (error) {
         console.error(error);
