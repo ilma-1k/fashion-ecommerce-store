@@ -202,11 +202,10 @@ function dashboardPage(data) {
   <title>Fashion Store Dashboard</title><style>
   ${sharedStyles}
   .welcome{background:var(--beige);border-radius:12px;padding:27px;margin-bottom:28px}
-  .cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:16px}
   .card{background:white;border:1px solid var(--border);border-radius:10px;padding:21px}
   .card-label{color:var(--muted);font-size:12px}
   .card-value{font-size:25px;font-weight:600;margin:17px 0}
-  @media(max-width:950px){.cards{grid-template-columns:repeat(2,1fr)}}
   </style></head><body><div class="layout">
   ${sidebar("overview")}<main class="main">
   <h1>Dashboard Overview</h1>
@@ -215,8 +214,11 @@ function dashboardPage(data) {
   <h2>Business Overview</h2><section class="cards">
   <div class="card"><div class="card-label">TOTAL PRODUCTS</div><div class="card-value">${data.products}</div></div>
   <div class="card"><div class="card-label">PRODUCT VARIANTS</div><div class="card-value">${data.variants}</div></div>
-  <div class="card"><div class="card-label">TOTAL ORDERS</div><div class="card-value">${data.orders}</div></div>
-  <div class="card"><div class="card-label">ORDER VALUE</div><div class="card-value">${money(data.orderValue)}</div></div>
+  <div class="card"><div class="card-label">TOTAL ORDERS</div><div class="card-value">${data.totalOrders}</div></div>
+  <div class="card"><div class="card-label">PENDING ORDERS</div><div class="card-value">${data.pendingOrders}</div></div>
+  <div class="card"><div class="card-label">COMPLETED ORDERS</div><div class="card-value">${data.completedOrders}</div></div>
+  <div class="card"><div class="card-label">CANCELLED ORDERS</div><div class="card-value">${data.cancelledOrders}</div></div>
+  <div class="card"><div class="card-label">ORDER VALUE (EXCL. CANCELLED)</div><div class="card-value">${money(data.orderValue)}</div></div>
   </section></main></div></body></html>`;
 }
 
@@ -1817,26 +1819,52 @@ export default {
       }
     }
 
-    // Dashboard
+    // -------------------- UPDATED DASHBOARD --------------------
+
     if (path === "/admin" && request.method === "GET") {
       if (!await verifySession(request, env.SESSION_SECRET)) {
         return Response.redirect(`${url.origin}/admin/login`, 303);
       }
 
       try {
-        const [products, variants, orders, orderValue] = await Promise.all([
-          env.DB.prepare("SELECT COUNT(*) AS total FROM products WHERE is_active = 1").first(),
-          env.DB.prepare("SELECT COUNT(*) AS total FROM product_variants WHERE is_active = 1").first(),
-          env.DB.prepare("SELECT COUNT(*) AS total FROM orders").first(),
-          env.DB.prepare("SELECT COALESCE(SUM(total_lkr),0) AS total FROM orders").first()
+        const [products, variants, orderStats] = await Promise.all([
+          env.DB.prepare(
+            "SELECT COUNT(*) AS total FROM products WHERE is_active = 1"
+          ).first(),
+
+          env.DB.prepare(
+            "SELECT COUNT(*) AS total FROM product_variants WHERE is_active = 1"
+          ).first(),
+
+          env.DB.prepare(`
+            SELECT
+              COUNT(*) AS total_orders,
+              SUM(CASE WHEN order_status = 'pending' THEN 1 ELSE 0 END) AS pending_orders,
+              SUM(CASE WHEN order_status = 'delivered' THEN 1 ELSE 0 END) AS completed_orders,
+              SUM(CASE WHEN order_status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_orders,
+              COALESCE(
+                SUM(
+                  CASE
+                    WHEN order_status != 'cancelled' THEN total_lkr
+                    ELSE 0
+                  END
+                ),
+                0
+              ) AS order_value
+            FROM orders
+          `).first()
         ]);
 
         return new Response(dashboardPage({
           products: products.total,
           variants: variants.total,
-          orders: orders.total,
-          orderValue: orderValue.total
+          totalOrders: orderStats.total_orders || 0,
+          pendingOrders: orderStats.pending_orders || 0,
+          completedOrders: orderStats.completed_orders || 0,
+          cancelledOrders: orderStats.cancelled_orders || 0,
+          orderValue: orderStats.order_value || 0
         }), { headers: pageHeaders() });
+
       } catch (error) {
         console.error(error);
         return new Response("Unable to load dashboard.", { status: 500 });
