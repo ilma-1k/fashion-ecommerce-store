@@ -4,7 +4,10 @@ const encoder = new TextEncoder();
 function base64url(bytes) {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+  return btoa(binary)
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
 }
 
 function fromBase64url(value) {
@@ -19,9 +22,16 @@ async function sign(value, secret) {
     encoder.encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
-    ["sign", "verify"]
+    ["sign"]
   );
-  return key;
+
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(value)
+  );
+
+  return base64url(new Uint8Array(signature));
 }
 
 async function createSession(secret) {
@@ -31,14 +41,8 @@ async function createSession(secret) {
     }))
   );
 
-  const key = await sign(payload, secret);
-  const signature = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    encoder.encode(payload)
-  );
-
-  return `${payload}.${base64url(new Uint8Array(signature))}`;
+  const signature = await sign(payload, secret);
+  return `${payload}.${signature}`;
 }
 
 async function verifySession(request, secret) {
@@ -51,15 +55,9 @@ async function verifySession(request, secret) {
     const [payload, signature] = match[1].split(".");
     if (!payload || !signature) return false;
 
-    const key = await sign(payload, secret);
-    const valid = await crypto.subtle.verify(
-      "HMAC",
-      key,
-      fromBase64url(signature),
-      encoder.encode(payload)
-    );
+    const expectedSignature = await sign(payload, secret);
 
-    if (!valid) return false;
+    if (signature !== expectedSignature) return false;
 
     const data = JSON.parse(
       new TextDecoder().decode(fromBase64url(payload))
