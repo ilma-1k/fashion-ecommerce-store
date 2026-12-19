@@ -7,5 +7,12 @@
   "assets": {
     "directory": "./",
     "binding": "ASSETS"
-  }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "fashion_store_db",
+      "database_id": "4e2cc0e5-0988-4172-9fa5-53acc4145cfa"
+    }
+  ]
 }
