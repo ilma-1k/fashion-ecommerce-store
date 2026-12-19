@@ -1,4 +1,3 @@
-
 const encoder = new TextEncoder();
 
 const MAX_LOGIN_ATTEMPTS = 5;
@@ -365,29 +364,155 @@ function inventoryPage(variants, history) {
 
 // -------------------- ADMIN ORDERS PAGE --------------------
 
-function ordersPage(orders) {
-  const rows = orders.map(o => `
-    <tr>
-      <td>#${o.order_id}</td>
-      <td>${escapeHtml(o.customer_name)}</td>
-      <td>${escapeHtml(o.phone)}</td>
-      <td>${escapeHtml(o.payment_method === "bank_transfer" ? "Bank transfer" : "Cash on delivery")}</td>
-      <td>${escapeHtml(o.payment_status)}</td>
-      <td>${escapeHtml(o.order_status)}</td>
-      <td>${money(o.total_lkr)}</td>
-      <td>${escapeHtml(o.created_at)}</td>
-    </tr>`).join("");
+function ordersPage(orders, items) {
+  const itemsByOrder = new Map();
+
+  for (const item of items) {
+    if (!itemsByOrder.has(item.order_id)) {
+      itemsByOrder.set(item.order_id, []);
+    }
+    itemsByOrder.get(item.order_id).push(item);
+  }
+
+  const rows = orders.map(o => {
+    const orderItems = itemsByOrder.get(o.order_id) || [];
+
+    const itemRows = orderItems.map(item => `
+      <tr>
+        <td>${escapeHtml(item.product_name)}</td>
+        <td>${escapeHtml(item.sku)}</td>
+        <td>${escapeHtml(item.size || "-")}</td>
+        <td>${escapeHtml(item.colour || "-")}</td>
+        <td>${item.quantity}</td>
+        <td>${money(item.unit_price_lkr)}</td>
+        <td>${money(item.line_total_lkr)}</td>
+      </tr>
+    `).join("");
+
+    return `
+      <tr>
+        <td>#${o.order_id}</td>
+        <td>${escapeHtml(o.customer_name)}</td>
+        <td>${escapeHtml(o.phone)}</td>
+        <td>${escapeHtml(o.payment_method === "bank_transfer" ? "Bank transfer" : "Cash on delivery")}</td>
+        <td>${escapeHtml(o.payment_status)}</td>
+        <td>${escapeHtml(o.order_status)}</td>
+        <td>${money(o.total_lkr)}</td>
+        <td>${escapeHtml(o.created_at)}</td>
+        <td><button type="button" class="secondary" onclick="toggleDetails(${o.order_id})">View details</button></td>
+      </tr>
+
+      <tr id="details-${o.order_id}" style="display:none">
+        <td colspan="9">
+          <div class="order-details">
+            <h3>Order #${o.order_id} details</h3>
+            <p><strong>Customer:</strong> ${escapeHtml(o.customer_name)}</p>
+            <p><strong>Phone:</strong> ${escapeHtml(o.phone)}</p>
+            <p><strong>Delivery address:</strong> ${escapeHtml(o.delivery_address)}</p>
+            <p><strong>Subtotal:</strong> ${money(o.subtotal_lkr)}</p>
+            <p><strong>Delivery fee:</strong> ${money(o.delivery_fee_lkr)}</p>
+            <p><strong>Total:</strong> ${money(o.total_lkr)}</p>
+
+            <h4>Purchased items</h4>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Product</th><th>SKU</th><th>Size</th><th>Colour</th><th>Quantity</th><th>Unit price</th><th>Line total</th></tr>
+                </thead>
+                <tbody>${itemRows || '<tr><td colspan="7">No order items found.</td></tr>'}</tbody>
+              </table>
+            </div>
+
+            <h4>Update order</h4>
+            <div class="grid">
+              <label>Order status
+                <select id="order-status-${o.order_id}">
+                  ${["pending","confirmed","processing","shipped","delivered","cancelled"].map(status =>
+                    `<option value="${status}" ${o.order_status === status ? "selected" : ""}>${status.charAt(0).toUpperCase() + status.slice(1)}</option>`
+                  ).join("")}
+                </select>
+              </label>
+
+              <label>Payment status
+                <select id="payment-status-${o.order_id}">
+                  ${["pending","paid","failed","refunded"].map(status =>
+                    `<option value="${status}" ${o.payment_status === status ? "selected" : ""}>${status.charAt(0).toUpperCase() + status.slice(1)}</option>`
+                  ).join("")}
+                </select>
+              </label>
+            </div>
+
+            <button type="button" onclick="updateOrder(${o.order_id})">Save changes</button>
+            <p id="order-message-${o.order_id}" role="status"></p>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join("");
 
   return `<!DOCTYPE html><html><head><meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Orders | Fashion Store</title><style>${sharedStyles}</style></head>
+  <title>Orders | Fashion Store</title><style>
+  ${sharedStyles}
+  .order-details{padding:20px;background:#faf9f6;border-radius:8px}
+  .order-details h3{margin-top:0}
+  .order-details h4{margin-top:25px}
+  .order-details p{font-size:14px;line-height:1.5}
+  .order-details button{margin-top:8px}
+  </style></head>
   <body><div class="layout">${sidebar("orders")}<main class="main">
-  <h1>Customer Orders</h1><p class="subtitle">Orders placed through your online store.</p>
+  <h1>Customer Orders</h1>
+  <p class="subtitle">View customer details, purchased items and manage order progress.</p>
   <section class="panel"><div class="table-wrap"><table>
-  <thead><tr><th>Order</th><th>Customer</th><th>Phone</th><th>Payment method</th>
-  <th>Payment status</th><th>Order status</th><th>Total</th><th>Date</th></tr></thead>
-  <tbody>${rows || '<tr><td colspan="8">No orders received yet.</td></tr>'}</tbody>
-  </table></div></section></main></div></body></html>`;
+  <thead><tr>
+    <th>Order</th><th>Customer</th><th>Phone</th><th>Payment method</th>
+    <th>Payment status</th><th>Order status</th><th>Total</th><th>Date</th><th>Details</th>
+  </tr></thead>
+  <tbody>${rows || '<tr><td colspan="9">No orders received yet.</td></tr>'}</tbody>
+  </table></div></section>
+  </main></div>
+  <script>
+  function toggleDetails(id){
+    const row=document.getElementById("details-"+id);
+    row.style.display=row.style.display==="none"?"table-row":"none";
+  }
+
+  async function updateOrder(id){
+    const button=event.target;
+    const message=document.getElementById("order-message-"+id);
+    const orderStatus=document.getElementById("order-status-"+id).value;
+    const paymentStatus=document.getElementById("payment-status-"+id).value;
+
+    if(orderStatus==="cancelled" && !confirm("Cancel this order and restore its sold stock?")){
+      return;
+    }
+
+    button.disabled=true;
+    message.textContent="Updating order...";
+
+    try{
+      const response=await fetch("/api/admin/orders/update",{
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({
+          order_id:id,
+          order_status:orderStatus,
+          payment_status:paymentStatus
+        })
+      });
+
+      const result=await response.json();
+      if(!response.ok)throw new Error(result.error||"Unable to update order.");
+
+      message.textContent=result.message||"Order updated successfully.";
+      setTimeout(()=>location.reload(),1000);
+    }catch(error){
+      message.textContent=error.message||"Unable to update order.";
+    }finally{
+      button.disabled=false;
+    }
+  }
+  </script></body></html>`;
 }
 
 // -------------------- CUSTOMER STOREFRONT --------------------
@@ -762,7 +887,6 @@ export default {
               line.selling_price_lkr, line.line_total
             ));
 
-            // The database trigger checks stock again when this movement is inserted.
             statements.push(env.DB.prepare(`
               INSERT INTO inventory_movements
                 (variant_id, movement_type, good_change, damaged_change, reference_note)
@@ -774,10 +898,8 @@ export default {
             ));
           }
 
-          // D1 batch executes these statements together.
           await env.DB.batch(statements);
         } catch (error) {
-          // Remove the order header if the item/stock transaction fails.
           await env.DB.prepare("DELETE FROM orders WHERE order_id = ?").bind(orderId).run();
           throw error;
         }
@@ -1004,16 +1126,149 @@ export default {
       }
     }
 
-    // Admin orders page
-    if (path === "/admin/orders" && request.method === "GET") {
-      if (!await verifySession(request, env.SESSION_SECRET)) return Response.redirect(`${url.origin}/admin/login`, 303);
+    // -------------------- UPDATE ORDER API --------------------
+
+    if (path === "/api/admin/orders/update" && request.method === "POST") {
+      if (!await verifySession(request, env.SESSION_SECRET)) {
+        return Response.json({ error: "Unauthorized." }, { status: 401 });
+      }
+
+      if (!isSameOrigin(request, url)) {
+        return Response.json({ error: "Invalid request origin." }, { status: 403 });
+      }
+
+      let data;
       try {
-        const result = await env.DB.prepare(`
-          SELECT order_id, customer_name, phone, payment_method, payment_status,
-            order_status, total_lkr, created_at
-          FROM orders ORDER BY order_id DESC LIMIT 200
-        `).all();
-        return new Response(ordersPage(result.results), { headers: pageHeaders() });
+        data = await request.json();
+      } catch {
+        return Response.json({ error: "Invalid request data." }, { status: 400 });
+      }
+
+      const validOrderStatuses = [
+        "pending", "confirmed", "processing",
+        "shipped", "delivered", "cancelled"
+      ];
+
+      const validPaymentStatuses = [
+        "pending", "paid", "failed", "refunded"
+      ];
+
+      if (!data || !Number.isSafeInteger(data.order_id) || data.order_id <= 0 ||
+          !validOrderStatuses.includes(data.order_status) ||
+          !validPaymentStatuses.includes(data.payment_status)) {
+        return Response.json({ error: "Invalid order information." }, { status: 400 });
+      }
+
+      try {
+        const current = await env.DB.prepare(
+          "SELECT order_status FROM orders WHERE order_id = ?"
+        ).bind(data.order_id).first();
+
+        if (!current) {
+          return Response.json({ error: "Order not found." }, { status: 404 });
+        }
+
+        if (current.order_status === "cancelled" && data.order_status !== "cancelled") {
+          return Response.json({ error: "Cancelled orders cannot be reopened." }, { status: 409 });
+        }
+
+        if (current.order_status === "delivered" && data.order_status !== "delivered") {
+          return Response.json({ error: "Delivered orders cannot be reopened or changed." }, { status: 409 });
+        }
+
+        if (current.order_status === "shipped" &&
+            !["shipped", "delivered", "cancelled"].includes(data.order_status)) {
+          return Response.json({ error: "A shipped order cannot move backwards." }, { status: 409 });
+        }
+
+        if (current.order_status === "processing" &&
+            !["processing", "shipped", "cancelled"].includes(data.order_status)) {
+          return Response.json({ error: "A processing order cannot move backwards." }, { status: 409 });
+        }
+
+        if (current.order_status === "confirmed" &&
+            !["confirmed", "processing", "shipped", "cancelled"].includes(data.order_status)) {
+          return Response.json({ error: "A confirmed order cannot move backwards." }, { status: 409 });
+        }
+
+        if (data.order_status === "cancelled" && data.payment_status === "paid") {
+          return Response.json({
+            error: "A cancelled order cannot remain marked as paid. Record a refund if payment was received."
+          }, { status: 400 });
+        }
+
+        if (current.order_status !== "cancelled" && data.order_status === "cancelled") {
+          const referenceNote = "Stock restored for cancelled order #" + data.order_id;
+
+          const results = await env.DB.batch([
+            env.DB.prepare(`
+              UPDATE orders
+              SET order_status = 'cancelled', payment_status = ?
+              WHERE order_id = ?
+                AND order_status NOT IN ('cancelled', 'delivered')
+            `).bind(data.payment_status, data.order_id),
+
+            env.DB.prepare(`
+              INSERT INTO inventory_movements
+                (variant_id, movement_type, good_change, damaged_change, reference_note)
+              SELECT variant_id, 'cancellation', quantity, 0, ?
+              FROM order_items
+              WHERE order_id = ? AND changes() = 1
+            `).bind(referenceNote, data.order_id)
+          ]);
+
+          if (!results[0]?.meta?.changes) {
+            return Response.json({
+              error: "This order has already been changed. Refresh the page."
+            }, { status: 409 });
+          }
+        } else {
+          await env.DB.prepare(`
+            UPDATE orders
+            SET order_status = ?, payment_status = ?
+            WHERE order_id = ?
+          `).bind(data.order_status, data.payment_status, data.order_id).run();
+        }
+
+        return Response.json({
+          success: true,
+          message: "Order updated successfully."
+        });
+      } catch (error) {
+        console.error("Order update error:", error);
+        return Response.json({ error: "Unable to update this order." }, { status: 500 });
+      }
+    }
+
+    // -------------------- ADMIN ORDERS PAGE --------------------
+
+    if (path === "/admin/orders" && request.method === "GET") {
+      if (!await verifySession(request, env.SESSION_SECRET)) {
+        return Response.redirect(`${url.origin}/admin/login`, 303);
+      }
+
+      try {
+        const [orders, items] = await Promise.all([
+          env.DB.prepare(`
+            SELECT order_id, customer_name, phone, delivery_address,
+              payment_method, payment_status, order_status,
+              subtotal_lkr, delivery_fee_lkr, total_lkr, created_at
+            FROM orders
+            ORDER BY order_id DESC LIMIT 200
+          `).all(),
+
+          env.DB.prepare(`
+            SELECT order_id, product_name, sku, size, colour,
+              quantity, unit_price_lkr, line_total_lkr
+            FROM order_items
+            ORDER BY order_item_id
+          `).all()
+        ]);
+
+        return new Response(
+          ordersPage(orders.results, items.results),
+          { headers: pageHeaders() }
+        );
       } catch (error) {
         console.error(error);
         return new Response("Unable to load orders.", { status: 500 });
