@@ -1,6 +1,9 @@
 
 const encoder = new TextEncoder();
 
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOCKOUT_DURATION = 15 * 60 * 1000;
+
 function base64url(bytes) {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -95,6 +98,58 @@ function isSameOrigin(request, url) {
   return request.headers.get("Origin") === url.origin;
 }
 
+function getClientIp(request) {
+  return request.headers.get("CF-Connecting-IP") || "unknown";
+}
+
+async function isLoginBlocked(env, ip) {
+  const result = await env.DB.prepare(
+    "SELECT attempts, window_started_at FROM admin_login_attempts WHERE ip_address = ?"
+  ).bind(ip).first();
+
+  if (!result) return false;
+
+  const now = Date.now();
+
+  return (
+    result.attempts >= MAX_LOGIN_ATTEMPTS &&
+    now - result.window_started_at < LOCKOUT_DURATION
+  );
+}
+
+async function recordFailedLogin(env, ip) {
+  const now = Date.now();
+
+  await env.DB.prepare(`
+    INSERT INTO admin_login_attempts
+      (ip_address, attempts, window_started_at)
+    VALUES (?, 1, ?)
+    ON CONFLICT(ip_address) DO UPDATE SET
+      attempts = CASE
+        WHEN ? - window_started_at >= ? THEN 1
+        ELSE attempts + 1
+      END,
+      window_started_at = CASE
+        WHEN ? - window_started_at >= ? THEN ?
+        ELSE window_started_at
+      END
+  `).bind(
+    ip,
+    now,
+    now,
+    LOCKOUT_DURATION,
+    now,
+    LOCKOUT_DURATION,
+    now
+  ).run();
+}
+
+async function clearLoginAttempts(env, ip) {
+  await env.DB.prepare(
+    "DELETE FROM admin_login_attempts WHERE ip_address = ?"
+  ).bind(ip).run();
+}
+
 const loginPage = `
 <!DOCTYPE html>
 <html>
@@ -118,7 +173,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    if (!env.ADMIN_PASSWORD || !env.SESSION_SECRET) {
+    if (!env.ADMIN_PASSWORD || !env.SESSION_SECRET || !env.DB) {
       return new Response("Server configuration error", {
         status: 500
       });
@@ -164,6 +219,20 @@ export default {
         });
       }
 
+      const ip = getClientIp(request);
+
+      // Remove old records to prevent unnecessary database growth.
+      await env.DB.prepare(
+        "DELETE FROM admin_login_attempts WHERE window_started_at < ?"
+      ).bind(Date.now() - 24 * 60 * 60 * 1000).run();
+
+      if (await isLoginBlocked(env, ip)) {
+        return new Response(
+          "Too many failed login attempts. Please try again after 15 minutes.",
+          { status: 429 }
+        );
+      }
+
       let form;
 
       try {
@@ -181,10 +250,14 @@ export default {
         password.length > 256 ||
         password !== env.ADMIN_PASSWORD
       ) {
+        await recordFailedLogin(env, ip);
+
         return new Response("Incorrect password", {
           status: 401
         });
       }
+
+      await clearLoginAttempts(env, ip);
 
       const session = await createSession(env.SESSION_SECRET);
 
