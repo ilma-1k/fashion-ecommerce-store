@@ -1,9 +1,10 @@
+
 const encoder = new TextEncoder();
 
 const MAX_LOGIN_ATTEMPTS = 5;
 const LOCKOUT_DURATION = 15 * 60 * 1000;
-
-// -------------------- SECURITY --------------------
+const MAX_ORDER_ITEMS = 30;
+const MAX_ORDER_QUANTITY = 100;
 
 function base64url(bytes) {
   let binary = "";
@@ -51,7 +52,6 @@ async function verifySession(request, secret) {
     const [payload, signature] = parts;
     if (!payload || !signature) return false;
     if (!constantTimeEqual(signature, await sign(payload, secret))) return false;
-
     const data = JSON.parse(new TextDecoder().decode(fromBase64url(payload)));
     return Number.isFinite(data.exp) && data.exp > Date.now();
   } catch {
@@ -84,14 +84,8 @@ async function recordFailedLogin(env, ip) {
     INSERT INTO admin_login_attempts (ip_address, attempts, window_started_at)
     VALUES (?, 1, ?)
     ON CONFLICT(ip_address) DO UPDATE SET
-      attempts = CASE
-        WHEN ? - window_started_at >= ? THEN 1
-        ELSE attempts + 1
-      END,
-      window_started_at = CASE
-        WHEN ? - window_started_at >= ? THEN ?
-        ELSE window_started_at
-      END
+      attempts = CASE WHEN ? - window_started_at >= ? THEN 1 ELSE attempts + 1 END,
+      window_started_at = CASE WHEN ? - window_started_at >= ? THEN ? ELSE window_started_at END
   `).bind(ip, now, now, LOCKOUT_DURATION, now, LOCKOUT_DURATION, now).run();
 }
 
@@ -122,54 +116,44 @@ function pageHeaders() {
   };
 }
 
-// -------------------- LOGIN PAGE --------------------
-
-const loginPage = `
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fashion Store Admin</title>
-<style>
-body {
-  margin:0;background:#faf9f6;font-family:Arial,sans-serif;
-  display:grid;place-items:center;min-height:100vh;color:#24221f;
-}
-.login-box {
-  background:white;padding:35px;border-radius:12px;
-  width:min(340px,85%);border:1px solid #e9e5df;
-}
-h1{font-size:23px}
-label{display:block;margin:20px 0 8px}
-input{width:100%;padding:12px;border:1px solid #d6c5ae;border-radius:6px;box-sizing:border-box}
-button{width:100%;margin-top:20px;padding:12px;background:#24221f;color:white;border:0;border-radius:6px;cursor:pointer}
-</style>
-</head>
-<body>
-<div class="login-box">
-<h1>FASHION STORE</h1>
-<p>Administrator Login</p>
-<form method="POST" action="/api/admin/login">
-<label>Admin Password</label>
-<input type="password" name="password" required maxlength="256">
-<button type="submit">Login</button>
-</form>
-</div>
-</body>
-</html>`;
-
-// -------------------- SHARED ADMIN SIDEBAR --------------------
+const sharedStyles = `
+:root{--ivory:#faf9f6;--beige:#e9dfd1;--black:#24221f;--muted:#858078;--border:#e9e5df}
+*{box-sizing:border-box}
+body{margin:0;background:var(--ivory);color:var(--black);font-family:Arial,sans-serif}
+.layout{display:flex;min-height:100vh}
+.sidebar{width:235px;background:var(--black);color:white;padding:28px 18px;flex-shrink:0}
+.brand{font-size:20px;letter-spacing:2px}
+.brand-sub{color:#c9bca9;font-size:10px;letter-spacing:3px}
+.nav-title{color:#a9a39a;font-size:10px;margin:35px 12px 12px}
+.nav a{display:block;color:#d8d4ce;text-decoration:none;padding:13px 12px;border-radius:7px;font-size:14px}
+.nav a.active,.nav a:hover{background:#49443d;color:white}
+.main{flex:1;min-width:0;padding:30px 4%}
+.subtitle{color:var(--muted);font-size:14px}
+.panel{background:white;border:1px solid var(--border);border-radius:10px;padding:22px;margin-top:25px}
+input,select,textarea{width:100%;padding:11px;border:1px solid #d6c5ae;border-radius:6px;margin-top:7px;font:inherit}
+label{display:block;font-size:13px;margin-bottom:15px}
+textarea{min-height:75px;resize:vertical}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px}
+button{background:var(--black);color:white;border:0;border-radius:6px;padding:12px 17px;cursor:pointer}
+button:disabled{opacity:.55;cursor:not-allowed}
+.secondary{background:var(--beige);color:var(--black)}
+table{width:100%;border-collapse:collapse;margin-top:15px}
+th,td{text-align:left;padding:12px 8px;border-bottom:1px solid var(--border);font-size:13px}
+th{color:var(--muted)}
+.table-wrap{overflow-x:auto}
+.logout-button{background:#49443d}
+@media(max-width:700px){
+.layout{display:block}.sidebar{width:100%;padding:20px}
+.nav{display:flex;overflow-x:auto;gap:5px}.nav a{white-space:nowrap}
+.grid{grid-template-columns:1fr}.main{padding:22px 15px}
+}`;
 
 function sidebar(active) {
   const links = [
     ["/admin", "Overview", "overview"],
     ["/admin/products", "Products", "products"],
     ["/admin/inventory", "Inventory", "inventory"],
-    ["/admin#orders", "Orders", "orders"],
-    ["/admin#customers", "Customers", "customers"],
-    ["/admin#reports", "Reports", "reports"],
-    ["/admin#settings", "Settings", "settings"]
+    ["/admin/orders", "Orders", "orders"]
   ];
 
   return `
@@ -189,515 +173,664 @@ function sidebar(active) {
   </aside>`;
 }
 
-const sharedStyles = `
-:root {
-  --ivory:#faf9f6;--beige:#e9dfd1;--black:#24221f;
-  --muted:#858078;--border:#e9e5df;
-}
-*{box-sizing:border-box}
-body{margin:0;background:var(--ivory);color:var(--black);font-family:Arial,sans-serif}
-.layout{display:flex;min-height:100vh}
-.sidebar{width:235px;background:var(--black);color:white;padding:28px 18px;flex-shrink:0}
-.brand{font-size:20px;letter-spacing:2px}
-.brand-sub{color:#c9bca9;font-size:10px;letter-spacing:3px}
-.nav-title{color:#a9a39a;font-size:10px;margin:40px 12px 12px}
-.nav a{display:block;color:#d8d4ce;text-decoration:none;padding:13px 12px;border-radius:7px;font-size:14px}
-.nav a.active,.nav a:hover{background:#49443d;color:white}
-.main{flex:1;min-width:0;padding:30px 4%}
-h1{margin-bottom:8px}
-.subtitle{color:var(--muted);font-size:14px}
-.panel{background:white;border:1px solid var(--border);border-radius:10px;padding:22px;margin-top:25px}
-input,select,textarea{width:100%;padding:11px;border:1px solid #d6c5ae;border-radius:6px;margin-top:7px;font:inherit}
-label{display:block;font-size:13px;margin-bottom:15px}
-textarea{min-height:75px;resize:vertical}
-.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px}
-button{background:var(--black);color:white;border:0;border-radius:6px;padding:12px 17px;cursor:pointer}
-button:disabled{opacity:.55;cursor:not-allowed}
-.secondary{background:var(--beige);color:var(--black)}
-table{width:100%;border-collapse:collapse;margin-top:15px}
-th,td{text-align:left;padding:12px 8px;border-bottom:1px solid var(--border);font-size:13px}
-th{color:var(--muted)}
-.table-wrap{overflow-x:auto}
-.logout-button{background:#49443d}
-@media(max-width:700px){
-  .layout{display:block}.sidebar{width:100%;padding:20px}
-  .nav{display:flex;overflow-x:auto;gap:5px}
-  .nav a{white-space:nowrap}.grid{grid-template-columns:1fr}
-  .main{padding:22px 15px}
-}`;
+// -------------------- LOGIN --------------------
+
+const loginPage = `
+<!DOCTYPE html><html><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fashion Store Admin</title>
+<style>
+body{margin:0;background:#faf9f6;font-family:Arial;display:grid;place-items:center;min-height:100vh;color:#24221f}
+.login-box{background:white;padding:35px;border-radius:12px;width:min(340px,85%);border:1px solid #e9e5df}
+input{width:100%;padding:12px;border:1px solid #d6c5ae;border-radius:6px;box-sizing:border-box}
+label{display:block;margin:20px 0 8px}
+button{width:100%;margin-top:20px;padding:12px;background:#24221f;color:white;border:0;border-radius:6px}
+</style></head><body>
+<div class="login-box"><h1>FASHION STORE</h1><p>Administrator Login</p>
+<form method="POST" action="/api/admin/login">
+<label>Admin Password</label><input type="password" name="password" required maxlength="256">
+<button type="submit">Login</button></form></div></body></html>`;
 
 // -------------------- DASHBOARD --------------------
 
 function dashboardPage(data) {
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fashion Store | Dashboard</title>
-<style>
-${sharedStyles}
-.welcome{background:var(--beige);border-radius:12px;padding:27px 30px;margin-bottom:28px}
-.welcome p{color:#665f55;font-size:14px}
-.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
-.card{background:white;border:1px solid var(--border);border-radius:10px;padding:21px}
-.card-label{color:var(--muted);font-size:12px}
-.card-value{font-size:25px;font-weight:600;margin:17px 0 7px}
-.card-note{color:var(--muted);font-size:11px}
-@media(max-width:950px){.cards{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:650px){.cards{grid-template-columns:1fr 1fr;gap:10px}}
-</style>
-</head>
-<body>
-<div class="layout">
-${sidebar("overview")}
-<main class="main">
-<p>FASHION STORE / ADMINISTRATION</p>
-<h1>Dashboard Overview</h1>
-<section class="welcome">
-<h2>Welcome to your store.</h2>
-<p>Manage your products, stock and orders from one place.</p>
-</section>
-<h2>Business Overview</h2>
-<section class="cards">
-<div class="card"><div class="card-label">TOTAL PRODUCTS</div><div class="card-value">${data.products}</div><div class="card-note">Active products</div></div>
-<div class="card"><div class="card-label">PRODUCT VARIANTS</div><div class="card-value">${data.variants}</div><div class="card-note">Sizes and colours</div></div>
-<div class="card"><div class="card-label">TOTAL ORDERS</div><div class="card-value">${data.orders}</div><div class="card-note">Recorded orders</div></div>
-<div class="card"><div class="card-label">ORDER VALUE</div><div class="card-value">${money(data.orderValue)}</div><div class="card-note">Recorded order totals</div></div>
-</section>
-</main>
-</div>
-</body>
-</html>`;
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Fashion Store Dashboard</title><style>
+  ${sharedStyles}
+  .welcome{background:var(--beige);border-radius:12px;padding:27px;margin-bottom:28px}
+  .cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+  .card{background:white;border:1px solid var(--border);border-radius:10px;padding:21px}
+  .card-label{color:var(--muted);font-size:12px}
+  .card-value{font-size:25px;font-weight:600;margin:17px 0}
+  @media(max-width:950px){.cards{grid-template-columns:repeat(2,1fr)}}
+  </style></head><body><div class="layout">
+  ${sidebar("overview")}<main class="main">
+  <h1>Dashboard Overview</h1>
+  <section class="welcome"><h2>Welcome to your store.</h2>
+  <p>Manage your products, stock and orders from one place.</p></section>
+  <h2>Business Overview</h2><section class="cards">
+  <div class="card"><div class="card-label">TOTAL PRODUCTS</div><div class="card-value">${data.products}</div></div>
+  <div class="card"><div class="card-label">PRODUCT VARIANTS</div><div class="card-value">${data.variants}</div></div>
+  <div class="card"><div class="card-label">TOTAL ORDERS</div><div class="card-value">${data.orders}</div></div>
+  <div class="card"><div class="card-label">ORDER VALUE</div><div class="card-value">${money(data.orderValue)}</div></div>
+  </section></main></div></body></html>`;
 }
 
-// -------------------- PRODUCTS PAGE --------------------
+// -------------------- PRODUCTS ADMIN PAGE --------------------
 
 function productsPage(products) {
-  const productRows = products.map(product => `
-    <tr>
-      <td>${escapeHtml(product.product_name)}</td>
-      <td>${escapeHtml(product.category)}</td>
-      <td>${escapeHtml(product.brand || "-")}</td>
-      <td>${product.variant_count}</td>
-      <td>${product.is_active ? "Active" : "Inactive"}</td>
-    </tr>`).join("");
+  const rows = products.map(p => `
+    <tr><td>${escapeHtml(p.product_name)}</td><td>${escapeHtml(p.category)}</td>
+    <td>${escapeHtml(p.brand || "-")}</td><td>${p.variant_count}</td>
+    <td>${p.is_active ? "Active" : "Inactive"}</td></tr>`).join("");
 
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Products | Fashion Store</title>
-<style>
-${sharedStyles}
-.variant{border:1px solid var(--border);border-radius:8px;padding:15px;margin:15px 0}
-.variant h3{margin-top:0;font-size:15px}
-.remove{background:#8b3434;padding:8px 12px}
-#message{margin-top:15px;font-size:14px}
-</style>
-</head>
-<body>
-<div class="layout">
-${sidebar("products")}
-<main class="main">
-<h1>Products</h1>
-<p class="subtitle">Add and manage your clothing collection.</p>
-
-<section class="panel">
-<h2>Add a New Product</h2>
-<form id="productForm">
-<div class="grid">
-<label>Product Name *
-<input name="product_name" required maxlength="150"></label>
-<label>Category *
-<select name="category" required>
-<option value="">Select category</option>
-<option>Men</option><option>Women</option><option>Kids</option>
-<option>Accessories</option><option>Other</option>
-</select></label>
-<label>Brand<input name="brand" maxlength="100"></label>
-<label>Image URL<input name="image_url" type="url" maxlength="1000" placeholder="https://example.com/image.jpg"></label>
-</div>
-<label>Description<textarea name="description" maxlength="2000"></textarea></label>
-<h2>Product Variants</h2>
-<p class="subtitle">Add each available size and colour combination.</p>
-<div id="variants"></div>
-<button type="button" class="secondary" id="addVariant">+ Add Another Variant</button>
-<p><button type="submit" id="saveButton">Save Product</button></p>
-<div id="message" role="status"></div>
-</form>
-</section>
-
-<section class="panel">
-<h2>Saved Products</h2>
-<div class="table-wrap">
-<table>
-<thead><tr><th>Product</th><th>Category</th><th>Brand</th><th>Variants</th><th>Status</th></tr></thead>
-<tbody>${productRows || '<tr><td colspan="5">No products added yet.</td></tr>'}</tbody>
-</table>
-</div>
-</section>
-</main>
-</div>
-
-<script>
-const variantsContainer=document.getElementById("variants");
-const form=document.getElementById("productForm");
-const message=document.getElementById("message");
-const saveButton=document.getElementById("saveButton");
-
-function addVariant(){
-  const box=document.createElement("div");
-  box.className="variant";
-  box.innerHTML=\`
-  <h3>Variant</h3>
-  <div class="grid">
-    <label>Size *<input class="size" required maxlength="40" placeholder="e.g. M, L, XL or Free Size"></label>
-    <label>Colour *<input class="colour" required maxlength="50" placeholder="e.g. Black"></label>
-    <label>Selling Price (LKR) *<input class="selling" type="number" min="1" step="1" required></label>
-    <label>Cost Price (LKR)<input class="cost" type="number" min="0" step="1"></label>
-  </div>
-  <button type="button" class="remove">Remove Variant</button>\`;
-  box.querySelector(".remove").addEventListener("click",()=>{
-    if(variantsContainer.children.length===1){message.textContent="At least one variant is required.";return;}
-    box.remove();renumberVariants();
-  });
-  variantsContainer.appendChild(box);renumberVariants();
-}
-function renumberVariants(){
-  [...variantsContainer.children].forEach((box,index)=>{
-    box.querySelector("h3").textContent="Variant "+(index+1);
-  });
-}
-document.getElementById("addVariant").addEventListener("click",addVariant);
-addVariant();
-
-form.addEventListener("submit",async event=>{
-  event.preventDefault();message.textContent="";
-  saveButton.disabled=true;saveButton.textContent="Saving...";
-  const variants=[...variantsContainer.children].map(box=>({
-    size:box.querySelector(".size").value.trim(),
-    colour:box.querySelector(".colour").value.trim(),
-    selling_price_lkr:Number(box.querySelector(".selling").value),
-    cost_price_lkr:box.querySelector(".cost").value===""?null:Number(box.querySelector(".cost").value)
-  }));
-  const data={
-    product_name:form.elements.product_name.value.trim(),
-    category:form.elements.category.value,
-    brand:form.elements.brand.value.trim(),
-    image_url:form.elements.image_url.value.trim(),
-    description:form.elements.description.value.trim(),
-    variants
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Products | Fashion Store</title><style>
+  ${sharedStyles}
+  .variant{border:1px solid var(--border);border-radius:8px;padding:15px;margin:15px 0}
+  .remove{background:#8b3434;padding:8px 12px}
+  </style></head><body><div class="layout">
+  ${sidebar("products")}<main class="main">
+  <h1>Products</h1><p class="subtitle">Add and manage your clothing collection.</p>
+  <section class="panel"><h2>Add a New Product</h2>
+  <form id="productForm"><div class="grid">
+  <label>Product Name *<input name="product_name" required maxlength="150"></label>
+  <label>Category *<select name="category" required>
+  <option value="">Select category</option><option>Men</option><option>Women</option>
+  <option>Kids</option><option>Accessories</option><option>Other</option></select></label>
+  <label>Brand<input name="brand" maxlength="100"></label>
+  <label>Image URL<input name="image_url" type="url" maxlength="1000"></label>
+  </div><label>Description<textarea name="description" maxlength="2000"></textarea></label>
+  <h2>Product Variants</h2><div id="variants"></div>
+  <button type="button" class="secondary" id="addVariant">+ Add Another Variant</button>
+  <p><button type="submit" id="saveButton">Save Product</button></p>
+  <div id="message" role="status"></div></form></section>
+  <section class="panel"><h2>Saved Products</h2><div class="table-wrap">
+  <table><thead><tr><th>Product</th><th>Category</th><th>Brand</th><th>Variants</th><th>Status</th></tr></thead>
+  <tbody>${rows || '<tr><td colspan="5">No products added yet.</td></tr>'}</tbody></table>
+  </div></section></main></div>
+  <script>
+  const container=document.getElementById("variants");
+  const form=document.getElementById("productForm");
+  const message=document.getElementById("message");
+  function addVariant(){
+    const box=document.createElement("div");box.className="variant";
+    box.innerHTML='<h3>Variant</h3><div class="grid">'+
+    '<label>Size *<input class="size" required maxlength="40" placeholder="M, L, XL"></label>'+
+    '<label>Colour *<input class="colour" required maxlength="50" placeholder="Black"></label>'+
+    '<label>Selling Price (LKR) *<input class="selling" type="number" min="1" required></label>'+
+    '<label>Cost Price (LKR)<input class="cost" type="number" min="0"></label></div>'+
+    '<button type="button" class="remove">Remove Variant</button>';
+    box.querySelector(".remove").onclick=()=>{if(container.children.length>1)box.remove();};
+    container.appendChild(box);
+  }
+  document.getElementById("addVariant").onclick=addVariant;addVariant();
+  form.onsubmit=async e=>{
+    e.preventDefault();const button=document.getElementById("saveButton");
+    button.disabled=true;message.textContent="Saving...";
+    const variants=[...container.children].map(b=>({
+      size:b.querySelector(".size").value.trim(),
+      colour:b.querySelector(".colour").value.trim(),
+      selling_price_lkr:Number(b.querySelector(".selling").value),
+      cost_price_lkr:b.querySelector(".cost").value===""?null:Number(b.querySelector(".cost").value)
+    }));
+    const data={
+      product_name:form.elements.product_name.value.trim(),
+      category:form.elements.category.value,
+      brand:form.elements.brand.value.trim(),
+      image_url:form.elements.image_url.value.trim(),
+      description:form.elements.description.value.trim(),variants
+    };
+    try{
+      const r=await fetch("/api/admin/products",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+      const result=await r.json();if(!r.ok)throw new Error(result.error);
+      message.textContent="Product saved successfully. SKUs: "+result.skus.join(", ");
+      setTimeout(()=>location.reload(),1200);
+    }catch(err){message.textContent=err.message||"Unable to save product.";}
+    finally{button.disabled=false;}
   };
-  try{
-    const response=await fetch("/api/admin/products",{
-      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)
-    });
-    const result=await response.json();
-    if(!response.ok)throw new Error(result.error||"Unable to save product.");
-    message.textContent="Product saved! Product ID: "+result.product_id+". SKUs: "+result.skus.join(", ");
-    form.reset();variantsContainer.innerHTML="";addVariant();
-    setTimeout(()=>window.location.reload(),1800);
-  }catch(error){message.textContent=error.message;}
-  finally{saveButton.disabled=false;saveButton.textContent="Save Product";}
-});
-</script>
-</body>
-</html>`;
+  </script></body></html>`;
 }
 
-// -------------------- INVENTORY PAGE --------------------
+// -------------------- INVENTORY ADMIN PAGE --------------------
 
 function inventoryPage(variants, history) {
-  const options = variants.map(item => `
-    <option value="${item.variant_id}">
-      ${escapeHtml(item.product_name)} — ${escapeHtml(item.size || "No size")} / ${escapeHtml(item.colour || "No colour")} (${escapeHtml(item.sku)})
-    </option>`).join("");
+  const options = variants.map(v => `
+    <option value="${v.variant_id}">${escapeHtml(v.product_name)} — ${escapeHtml(v.size || "-")} / ${escapeHtml(v.colour || "-")} (${escapeHtml(v.sku)})</option>`).join("");
 
-  const rows = variants.map(item => `
-    <tr>
-      <td>${escapeHtml(item.product_name)}</td>
-      <td>${escapeHtml(item.sku)}</td>
-      <td>${escapeHtml(item.size || "-")}</td>
-      <td>${escapeHtml(item.colour || "-")}</td>
-      <td>${item.good_stock}</td>
-      <td>${item.damaged_stock}</td>
-      <td>${money(item.selling_price_lkr)}</td>
-    </tr>`).join("");
+  const rows = variants.map(v => `
+    <tr><td>${escapeHtml(v.product_name)}</td><td>${escapeHtml(v.sku)}</td>
+    <td>${escapeHtml(v.size || "-")}</td><td>${escapeHtml(v.colour || "-")}</td>
+    <td>${v.good_stock}</td><td>${v.damaged_stock}</td><td>${money(v.selling_price_lkr)}</td></tr>`).join("");
 
-  const historyRows = history.map(item => `
-    <tr>
-      <td>${escapeHtml(item.product_name)}</td>
-      <td>${escapeHtml(item.sku)}</td>
-      <td>${escapeHtml(item.movement_type.replaceAll("_", " "))}</td>
-      <td>${item.good_change > 0 ? "+" : ""}${item.good_change}</td>
-      <td>${item.damaged_change > 0 ? "+" : ""}${item.damaged_change}</td>
-      <td>${escapeHtml(item.reference_note || "-")}</td>
-      <td>${escapeHtml(item.created_at)}</td>
-    </tr>`).join("");
+  const historyRows = history.map(h => `
+    <tr><td>${escapeHtml(h.product_name)}</td><td>${escapeHtml(h.sku)}</td>
+    <td>${escapeHtml(h.movement_type.replaceAll("_", " "))}</td>
+    <td>${h.good_change > 0 ? "+" : ""}${h.good_change}</td>
+    <td>${h.damaged_change > 0 ? "+" : ""}${h.damaged_change}</td>
+    <td>${escapeHtml(h.reference_note || "-")}</td><td>${escapeHtml(h.created_at)}</td></tr>`).join("");
 
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Inventory | Fashion Store</title>
-<style>
-${sharedStyles}
-.stock-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
-.summary-card{background:white;border:1px solid var(--border);border-radius:9px;padding:18px}
-.summary-label{color:var(--muted);font-size:12px}
-.summary-value{font-size:25px;font-weight:bold;margin-top:12px}
-.message{margin-top:15px;font-size:14px}
-.help{color:var(--muted);font-size:13px;line-height:1.5}
-@media(max-width:700px){.stock-summary{grid-template-columns:1fr}}
-</style>
-</head>
-<body>
-<div class="layout">
-${sidebar("inventory")}
-<main class="main">
-<h1>Inventory Management</h1>
-<p class="subtitle">Track available stock, damaged items and stock movements.</p>
-
-<section class="stock-summary">
-<div class="summary-card"><div class="summary-label">TOTAL GOOD STOCK</div><div class="summary-value">${variants.reduce((sum,v)=>sum+v.good_stock,0)}</div></div>
-<div class="summary-card"><div class="summary-label">TOTAL DAMAGED STOCK</div><div class="summary-value">${variants.reduce((sum,v)=>sum+v.damaged_stock,0)}</div></div>
-<div class="summary-card"><div class="summary-label">PRODUCT VARIANTS TRACKED</div><div class="summary-value">${variants.length}</div></div>
-</section>
-
-<section class="panel">
-<h2>Record a Stock Movement</h2>
-<p class="help">Choose a product variant and movement type. The system will update its stock balance and keep a history.</p>
-
-<form id="movementForm">
-<label>Product variant *
-<select name="variant_id" required>
-<option value="">Select a product variant</option>
-${options}
-</select>
-</label>
-
-<div class="grid">
-<label>Movement type *
-<select name="movement_type" required>
-<option value="">Select movement</option>
-<option value="opening_stock">Initial stock entry</option>
-<option value="stock_received">New stock received</option>
-<option value="mark_damaged">Move good stock to damaged</option>
-<option value="damaged_writeoff">Remove damaged stock</option>
-<option value="sale">Record a sale</option>
-</select>
-</label>
-
-<label>Quantity *
-<input name="quantity" type="number" min="1" step="1" required>
-</label>
-</div>
-
-<label>Note / Reference
-<input name="reference_note" maxlength="250" placeholder="e.g. Supplier delivery, shop sale, damaged item">
-</label>
-
-<button type="submit" id="movementButton">Save Stock Movement</button>
-<div class="message" id="movementMessage" role="status"></div>
-</form>
-</section>
-
-<section class="panel">
-<h2>Current Stock</h2>
-<p class="help">Good stock is available for sale. Damaged stock is kept separately.</p>
-<div class="table-wrap">
-<table>
-<thead><tr><th>Product</th><th>SKU</th><th>Size</th><th>Colour</th><th>Good stock</th><th>Damaged stock</th><th>Selling price</th></tr></thead>
-<tbody>${rows || '<tr><td colspan="7">No product variants yet. Add products first.</td></tr>'}</tbody>
-</table>
-</div>
-</section>
-
-<section class="panel">
-<h2>Stock Movement History</h2>
-<div class="table-wrap">
-<table>
-<thead><tr><th>Product</th><th>SKU</th><th>Movement</th><th>Good change</th><th>Damaged change</th><th>Note</th><th>Date</th></tr></thead>
-<tbody>${historyRows || '<tr><td colspan="7">No stock movements recorded yet.</td></tr>'}</tbody>
-</table>
-</div>
-</section>
-</main>
-</div>
-
-<script>
-const movementForm=document.getElementById("movementForm");
-const movementMessage=document.getElementById("movementMessage");
-const movementButton=document.getElementById("movementButton");
-
-movementForm.addEventListener("submit",async event=>{
-  event.preventDefault();
-  movementMessage.textContent="";
-  movementButton.disabled=true;
-  movementButton.textContent="Saving...";
-  const data={
-    variant_id:Number(movementForm.elements.variant_id.value),
-    movement_type:movementForm.elements.movement_type.value,
-    quantity:Number(movementForm.elements.quantity.value),
-    reference_note:movementForm.elements.reference_note.value.trim()
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Inventory | Fashion Store</title><style>
+  ${sharedStyles}
+  .summary{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .summary-card{background:white;border:1px solid var(--border);padding:18px;border-radius:9px}
+  .summary-value{font-size:25px;font-weight:bold;margin-top:12px}
+  @media(max-width:700px){.summary{grid-template-columns:1fr}}
+  </style></head><body><div class="layout">
+  ${sidebar("inventory")}<main class="main"><h1>Inventory Management</h1>
+  <p class="subtitle">Track available stock and damaged items.</p>
+  <section class="summary">
+  <div class="summary-card">TOTAL GOOD STOCK<div class="summary-value">${variants.reduce((s,v)=>s+v.good_stock,0)}</div></div>
+  <div class="summary-card">TOTAL DAMAGED STOCK<div class="summary-value">${variants.reduce((s,v)=>s+v.damaged_stock,0)}</div></div>
+  <div class="summary-card">PRODUCT VARIANTS<div class="summary-value">${variants.length}</div></div>
+  </section>
+  <section class="panel"><h2>Record a Stock Movement</h2>
+  <form id="movementForm"><label>Product variant *<select name="variant_id" required>
+  <option value="">Select a product variant</option>${options}</select></label>
+  <div class="grid"><label>Movement type *<select name="movement_type" required>
+  <option value="">Select movement</option><option value="opening_stock">Initial stock entry</option>
+  <option value="stock_received">New stock received</option><option value="mark_damaged">Move good stock to damaged</option>
+  <option value="damaged_writeoff">Remove damaged stock</option><option value="sale">Record a sale</option>
+  </select></label><label>Quantity *<input name="quantity" type="number" min="1" required></label></div>
+  <label>Note<input name="reference_note" maxlength="250"></label>
+  <button id="movementButton">Save Stock Movement</button><p id="movementMessage"></p>
+  </form></section>
+  <section class="panel"><h2>Current Stock</h2><div class="table-wrap"><table>
+  <thead><tr><th>Product</th><th>SKU</th><th>Size</th><th>Colour</th><th>Good</th><th>Damaged</th><th>Price</th></tr></thead>
+  <tbody>${rows || '<tr><td colspan="7">No product variants yet. Add products first.</td></tr>'}</tbody></table></div></section>
+  <section class="panel"><h2>Stock Movement History</h2><div class="table-wrap"><table>
+  <thead><tr><th>Product</th><th>SKU</th><th>Movement</th><th>Good change</th><th>Damaged change</th><th>Note</th><th>Date</th></tr></thead>
+  <tbody>${historyRows || '<tr><td colspan="7">No stock movements recorded yet.</td></tr>'}</tbody></table></div></section>
+  </main></div>
+  <script>
+  const form=document.getElementById("movementForm");
+  form.onsubmit=async e=>{
+    e.preventDefault();const b=document.getElementById("movementButton");
+    const msg=document.getElementById("movementMessage");b.disabled=true;msg.textContent="Saving...";
+    try{
+      const r=await fetch("/api/admin/inventory/movements",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({variant_id:Number(form.elements.variant_id.value),movement_type:form.elements.movement_type.value,
+      quantity:Number(form.elements.quantity.value),reference_note:form.elements.reference_note.value.trim()})});
+      const result=await r.json();if(!r.ok)throw new Error(result.error);
+      msg.textContent="Stock updated successfully.";setTimeout(()=>location.reload(),900);
+    }catch(err){msg.textContent=err.message||"Unable to update stock.";}
+    finally{b.disabled=false;}
   };
-  try{
-    const response=await fetch("/api/admin/inventory/movements",{
-      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)
-    });
-    const result=await response.json();
-    if(!response.ok)throw new Error(result.error||"Unable to save stock movement.");
-    movementMessage.textContent="Stock updated successfully.";
-    movementForm.reset();
-    setTimeout(()=>window.location.reload(),1000);
-  }catch(error){
-    movementMessage.textContent=error.message;
-  }finally{
-    movementButton.disabled=false;
-    movementButton.textContent="Save Stock Movement";
-  }
-});
-</script>
-</body>
-</html>`;
+  </script></body></html>`;
 }
 
-// -------------------- PRODUCT VALIDATION --------------------
+// -------------------- ADMIN ORDERS PAGE --------------------
+
+function ordersPage(orders) {
+  const rows = orders.map(o => `
+    <tr>
+      <td>#${o.order_id}</td>
+      <td>${escapeHtml(o.customer_name)}</td>
+      <td>${escapeHtml(o.phone)}</td>
+      <td>${escapeHtml(o.payment_method === "bank_transfer" ? "Bank transfer" : "Cash on delivery")}</td>
+      <td>${escapeHtml(o.payment_status)}</td>
+      <td>${escapeHtml(o.order_status)}</td>
+      <td>${money(o.total_lkr)}</td>
+      <td>${escapeHtml(o.created_at)}</td>
+    </tr>`).join("");
+
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Orders | Fashion Store</title><style>${sharedStyles}</style></head>
+  <body><div class="layout">${sidebar("orders")}<main class="main">
+  <h1>Customer Orders</h1><p class="subtitle">Orders placed through your online store.</p>
+  <section class="panel"><div class="table-wrap"><table>
+  <thead><tr><th>Order</th><th>Customer</th><th>Phone</th><th>Payment method</th>
+  <th>Payment status</th><th>Order status</th><th>Total</th><th>Date</th></tr></thead>
+  <tbody>${rows || '<tr><td colspan="8">No orders received yet.</td></tr>'}</tbody>
+  </table></div></section></main></div></body></html>`;
+}
+
+// -------------------- CUSTOMER STOREFRONT --------------------
+
+const shopPage = `<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FASHION STORE | Online Shopping</title>
+<style>
+:root{--ivory:#faf9f6;--beige:#e9dfd1;--black:#24221f;--muted:#858078;--border:#e9e5df}
+*{box-sizing:border-box}
+body{margin:0;background:var(--ivory);color:var(--black);font-family:Arial,sans-serif}
+header{background:white;border-bottom:1px solid var(--border);padding:20px 5%;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:5}
+.logo{font-size:21px;letter-spacing:3px;font-weight:bold}
+header a{color:var(--black);text-decoration:none}
+.hero{padding:65px 7%;background:var(--beige)}
+.hero h1{font-size:clamp(32px,5vw,54px);margin:0 0 12px}
+.hero p{color:#665f55;line-height:1.6}
+main{padding:35px 5%}
+.products{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px}
+.product{background:white;border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.product img{width:100%;height:290px;object-fit:cover;background:#eee}
+.no-image{height:290px;display:grid;place-items:center;background:#eee;color:#777}
+.product-info{padding:17px}
+.product-info h3{margin:0 0 8px}
+.price{font-weight:bold;margin:12px 0}
+.product select,.product input{width:100%;padding:10px;margin:6px 0 12px;border:1px solid #d6c5ae;border-radius:5px}
+button{background:var(--black);color:white;border:0;border-radius:5px;padding:12px 16px;cursor:pointer}
+button:disabled{opacity:.5}
+.cart{background:white;border:1px solid var(--border);border-radius:10px;padding:22px;margin-top:35px}
+.cart-row{display:flex;justify-content:space-between;gap:15px;padding:12px 0;border-bottom:1px solid var(--border)}
+.cart-row button{padding:5px 10px;background:#8b3434}
+.checkout{margin-top:25px;padding-top:20px;border-top:1px solid var(--border)}
+.checkout label{display:block;font-size:13px;margin:12px 0}
+.checkout input,.checkout textarea{width:100%;padding:11px;border:1px solid #d6c5ae;border-radius:5px;margin-top:6px}
+.checkout textarea{min-height:80px}
+.payment-option{display:flex;gap:10px;align-items:center}
+.payment-option input{width:auto}
+#message{margin-top:15px;line-height:1.5}
+footer{padding:30px;text-align:center;color:var(--muted)}
+@media(max-width:850px){.products{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){.products{grid-template-columns:1fr}.product img,.no-image{height:250px}}
+</style></head><body>
+<header><a href="/shop" class="logo">FASHION STORE</a><a href="#cart">MY CART 🛍</a></header>
+<section class="hero"><h1>Find your style.</h1>
+<p>Discover your next favourite pieces in our clothing collection.</p>
+</section>
+<main><h2>Our Collection</h2><p id="loading">Loading products...</p>
+<div class="products" id="products"></div>
+<section class="cart" id="cart"><h2>Your Shopping Cart</h2>
+<div id="cartItems">Your cart is empty.</div><h3 id="cartTotal">Total: LKR 0</h3>
+<div class="checkout"><h2>Checkout</h2>
+<form id="checkoutForm">
+<label>Full name *<input name="customer_name" required maxlength="120"></label>
+<label>Phone number *<input name="phone" required maxlength="30" placeholder="Your contact number"></label>
+<label>Delivery address *<textarea name="delivery_address" required maxlength="1000"></textarea></label>
+<p><strong>Choose payment method</strong></p>
+<label class="payment-option"><input type="radio" name="payment_method" value="cod" checked> Cash on Delivery</label>
+<label class="payment-option"><input type="radio" name="payment_method" value="bank_transfer"> Bank Transfer</label>
+<p style="font-size:13px;color:#777">For bank transfers, the store will provide payment instructions after your order is placed. Your payment will remain pending until verified.</p>
+<button id="placeOrder" type="submit">Place Order</button>
+<div id="message" role="status"></div>
+</form></div></section></main>
+<footer>FASHION STORE · Thank you for shopping with us.</footer>
+<script>
+let products=[];
+let cart=JSON.parse(localStorage.getItem("fashion_cart")||"{}");
+const productArea=document.getElementById("products");
+const cartArea=document.getElementById("cartItems");
+const totalArea=document.getElementById("cartTotal");
+const message=document.getElementById("message");
+function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function money(v){return "LKR "+Number(v||0).toLocaleString("en-LK");}
+function saveCart(){localStorage.setItem("fashion_cart",JSON.stringify(cart));}
+function drawProducts(){
+  document.getElementById("loading").style.display="none";
+  if(!products.length){productArea.innerHTML="<p>Our collection is being prepared. Please check again soon.</p>";return;}
+  productArea.innerHTML=products.map(p=>{
+    const available=p.variants.filter(v=>v.good_stock>0);
+    const image=p.image_url?
+      '<img src="'+esc(p.image_url)+'" alt="'+esc(p.product_name)+'" loading="lazy">':
+      '<div class="no-image">FASHION STORE</div>';
+    const options=available.map(v=>'<option value="'+v.variant_id+'">'+esc(v.size)+' / '+esc(v.colour)+' — '+money(v.selling_price_lkr)+' ('+v.good_stock+' available)</option>').join("");
+    return '<article class="product">'+image+'<div class="product-info"><h3>'+esc(p.product_name)+'</h3>'+
+      '<p>'+esc(p.description||"")+'</p><p>'+esc(p.category)+'</p>'+
+      (available.length?
+      '<select id="variant-'+p.product_id+'">'+options+'</select><button type="button" onclick="addToCart('+p.product_id+')">Add to Cart</button>':
+      '<p>Currently out of stock</p>')+'</div></article>';
+  }).join("");
+}
+function addToCart(productId){
+  const select=document.getElementById("variant-"+productId);
+  if(!select)return;
+  const id=select.value;
+  const product=products.find(p=>p.product_id===productId);
+  const variant=product.variants.find(v=>v.variant_id===Number(id));
+  if(!variant)return;
+  const existing=cart[id]?cart[id].quantity:0;
+  if(existing>=variant.good_stock){alert("You cannot add more than the available stock.");return;}
+  cart[id]={variant_id:variant.variant_id,quantity:existing+1};
+  saveCart();drawCart();
+}
+function drawCart(){
+  const entries=Object.values(cart);
+  if(!entries.length){cartArea.textContent="Your cart is empty.";totalArea.textContent="Total: LKR 0";return;}
+  let total=0;
+  cartArea.innerHTML=entries.map(item=>{
+    let v=null,p=null;
+    for(const product of products){const found=product.variants.find(x=>x.variant_id===item.variant_id);if(found){v=found;p=product;break;}}
+    if(!v)return "";
+    const line=v.selling_price_lkr*item.quantity;total+=line;
+    return '<div class="cart-row"><div><strong>'+esc(p.product_name)+'</strong><br>'+
+      esc(v.size)+' / '+esc(v.colour)+' · '+money(v.selling_price_lkr)+' × '+item.quantity+
+      '</div><div><strong>'+money(line)+'</strong><br><button type="button" onclick="removeItem('+v.variant_id+')">Remove</button></div></div>';
+  }).join("");
+  totalArea.textContent="Total: "+money(total);
+}
+function removeItem(id){delete cart[id];saveCart();drawCart();}
+async function loadProducts(){
+  try{
+    const r=await fetch("/api/shop/products");
+    if(!r.ok)throw new Error("Could not load products.");
+    products=await r.json();drawProducts();drawCart();
+  }catch(e){document.getElementById("loading").textContent=e.message;}
+}
+document.getElementById("checkoutForm").onsubmit=async e=>{
+  e.preventDefault();
+  if(!Object.keys(cart).length){message.textContent="Your cart is empty.";return;}
+  const button=document.getElementById("placeOrder");
+  button.disabled=true;message.textContent="Placing your order...";
+  const form=e.target;
+  const data={
+    customer_name:form.elements.customer_name.value.trim(),
+    phone:form.elements.phone.value.trim(),
+    delivery_address:form.elements.delivery_address.value.trim(),
+    payment_method:form.elements.payment_method.value,
+    items:Object.values(cart)
+  };
+  try{
+    const r=await fetch("/api/shop/checkout",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+    const result=await r.json();
+    if(!r.ok)throw new Error(result.error||"Unable to place your order.");
+    cart={};saveCart();
+    message.textContent="Your order #"+result.order_id+" has been placed. "+
+      (data.payment_method==="bank_transfer"?
+      "Payment is pending. The store will provide bank transfer instructions.":
+      "Please pay when your order is delivered.")+" Order total: "+money(result.total_lkr);
+    form.reset();drawCart();
+  }catch(err){message.textContent=err.message;}
+  finally{button.disabled=false;}
+};
+loadProducts();
+</script></body></html>`;
+
+// -------------------- VALIDATION --------------------
 
 function validateProduct(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return "Invalid product information.";
-
-  if (typeof data.product_name !== "string" || !data.product_name.trim() || data.product_name.length > 150)
-    return "Enter a valid product name.";
-
-  if (typeof data.category !== "string" || !data.category.trim() || data.category.length > 100)
-    return "Select a valid category.";
-
-  if (typeof data.brand !== "string" || data.brand.length > 100)
-    return "Brand must be 100 characters or fewer.";
-
-  if (typeof data.description !== "string" || data.description.length > 2000)
-    return "Description must be 2000 characters or fewer.";
-
-  if (typeof data.image_url !== "string" || data.image_url.length > 1000)
-    return "Invalid image URL.";
+  if (typeof data.product_name !== "string" || !data.product_name.trim() || data.product_name.length > 150) return "Enter a valid product name.";
+  if (typeof data.category !== "string" || !data.category.trim() || data.category.length > 100) return "Select a valid category.";
+  if (typeof data.brand !== "string" || data.brand.length > 100) return "Brand must be 100 characters or fewer.";
+  if (typeof data.description !== "string" || data.description.length > 2000) return "Description must be 2000 characters or fewer.";
+  if (typeof data.image_url !== "string" || data.image_url.length > 1000) return "Invalid image URL.";
 
   if (data.image_url) {
     try {
       if (new URL(data.image_url).protocol !== "https:") return "Image URLs must use HTTPS.";
-    } catch {
-      return "Enter a valid image URL.";
-    }
+    } catch { return "Enter a valid image URL."; }
   }
 
-  if (!Array.isArray(data.variants) || data.variants.length < 1 || data.variants.length > 50)
-    return "Add between 1 and 50 product variants.";
+  if (!Array.isArray(data.variants) || data.variants.length < 1 || data.variants.length > 50) return "Add between 1 and 50 product variants.";
 
   const combinations = new Set();
-
-  for (const variant of data.variants) {
-    if (!variant || typeof variant.size !== "string" || !variant.size.trim() || variant.size.length > 40)
-      return "Every variant needs a valid size.";
-
-    if (typeof variant.colour !== "string" || !variant.colour.trim() || variant.colour.length > 50)
-      return "Every variant needs a valid colour.";
-
-    if (!Number.isSafeInteger(variant.selling_price_lkr) || variant.selling_price_lkr <= 0)
-      return "Selling prices must be positive whole numbers.";
-
-    if (variant.cost_price_lkr !== null &&
-      (!Number.isSafeInteger(variant.cost_price_lkr) || variant.cost_price_lkr < 0))
-      return "Cost prices must be zero or positive whole numbers.";
-
-    const combination = variant.size.trim().toLowerCase() + "|" + variant.colour.trim().toLowerCase();
-    if (combinations.has(combination)) return "You have entered the same size and colour combination twice.";
-    combinations.add(combination);
+  for (const v of data.variants) {
+    if (!v || typeof v.size !== "string" || !v.size.trim() || v.size.length > 40) return "Every variant needs a valid size.";
+    if (typeof v.colour !== "string" || !v.colour.trim() || v.colour.length > 50) return "Every variant needs a valid colour.";
+    if (!Number.isSafeInteger(v.selling_price_lkr) || v.selling_price_lkr <= 0) return "Selling prices must be positive whole numbers.";
+    if (v.cost_price_lkr !== null && (!Number.isSafeInteger(v.cost_price_lkr) || v.cost_price_lkr < 0)) return "Cost prices must be zero or positive whole numbers.";
+    const key = v.size.trim().toLowerCase() + "|" + v.colour.trim().toLowerCase();
+    if (combinations.has(key)) return "Duplicate size and colour combination.";
+    combinations.add(key);
   }
-
   return null;
 }
-
-// -------------------- INVENTORY MOVEMENT LOGIC --------------------
 
 function calculateMovement(type, quantity) {
   switch (type) {
     case "opening_stock":
-    case "stock_received":
-      return { good: quantity, damaged: 0 };
-
-    case "mark_damaged":
-      return { good: -quantity, damaged: quantity };
-
-    case "damaged_writeoff":
-      return { good: 0, damaged: -quantity };
-
-    case "sale":
-      return { good: -quantity, damaged: 0 };
-
-    default:
-      return null;
+    case "stock_received": return { good: quantity, damaged: 0 };
+    case "mark_damaged": return { good: -quantity, damaged: quantity };
+    case "damaged_writeoff": return { good: 0, damaged: -quantity };
+    case "sale": return { good: -quantity, damaged: 0 };
+    default: return null;
   }
 }
 
-// -------------------- MAIN WORKER --------------------
+// -------------------- WORKER --------------------
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const path = url.pathname;
 
     if (!env.ADMIN_PASSWORD || !env.SESSION_SECRET || !env.DB) {
       return new Response("Server configuration error", { status: 500 });
     }
 
-    // Database connection test
-    if (url.pathname === "/api/test-db") {
-      if (!await verifySession(request, env.SESSION_SECRET))
-        return new Response("Unauthorized", { status: 401 });
+    // Public shop landing
+    if (path === "/" || path === "/shop") {
+      return new Response(shopPage, { headers: pageHeaders() });
+    }
 
+    // Public product catalogue. Cost prices are never selected.
+    if (path === "/api/shop/products" && request.method === "GET") {
+      try {
+        const result = await env.DB.prepare(`
+          SELECT p.product_id, p.product_name, p.description, p.category, p.image_url,
+            v.variant_id, v.sku, v.size, v.colour, v.selling_price_lkr,
+            COALESCE((
+              SELECT SUM(m.good_change)
+              FROM inventory_movements m
+              WHERE m.variant_id = v.variant_id
+            ), 0) AS good_stock
+          FROM products p
+          JOIN product_variants v ON v.product_id = p.product_id
+          WHERE p.is_active = 1 AND v.is_active = 1
+          ORDER BY p.product_id DESC, v.variant_id
+        `).all();
+
+        const grouped = new Map();
+        for (const row of result.results) {
+          if (!grouped.has(row.product_id)) {
+            grouped.set(row.product_id, {
+              product_id: row.product_id,
+              product_name: row.product_name,
+              description: row.description,
+              category: row.category,
+              image_url: row.image_url,
+              variants: []
+            });
+          }
+          grouped.get(row.product_id).variants.push({
+            variant_id: row.variant_id,
+            sku: row.sku,
+            size: row.size,
+            colour: row.colour,
+            selling_price_lkr: row.selling_price_lkr,
+            good_stock: row.good_stock
+          });
+        }
+        return Response.json([...grouped.values()], {
+          headers: { "Cache-Control": "no-store" }
+        });
+      } catch (error) {
+        console.error("Shop products error:", error);
+        return Response.json({ error: "Unable to load products." }, { status: 500 });
+      }
+    }
+
+    // Public checkout
+    if (path === "/api/shop/checkout" && request.method === "POST") {
+      if (!isSameOrigin(request, url)) {
+        return Response.json({ error: "Invalid request origin." }, { status: 403 });
+      }
+
+      let data;
+      try { data = await request.json(); }
+      catch { return Response.json({ error: "Invalid checkout information." }, { status: 400 }); }
+
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        return Response.json({ error: "Invalid checkout information." }, { status: 400 });
+      }
+
+      if (typeof data.customer_name !== "string" || data.customer_name.trim().length < 2 || data.customer_name.length > 120) {
+        return Response.json({ error: "Enter your full name." }, { status: 400 });
+      }
+      if (typeof data.phone !== "string" || data.phone.trim().length < 7 || data.phone.length > 30) {
+        return Response.json({ error: "Enter a valid phone number." }, { status: 400 });
+      }
+      if (typeof data.delivery_address !== "string" || data.delivery_address.trim().length < 5 || data.delivery_address.length > 1000) {
+        return Response.json({ error: "Enter your delivery address." }, { status: 400 });
+      }
+      if (!["cod", "bank_transfer"].includes(data.payment_method)) {
+        return Response.json({ error: "Select a valid payment method." }, { status: 400 });
+      }
+      if (!Array.isArray(data.items) || data.items.length < 1 || data.items.length > MAX_ORDER_ITEMS) {
+        return Response.json({ error: "Your cart is empty or contains too many items." }, { status: 400 });
+      }
+
+      const quantities = new Map();
+      for (const item of data.items) {
+        if (!item || !Number.isSafeInteger(item.variant_id) || item.variant_id <= 0 ||
+            !Number.isSafeInteger(item.quantity) || item.quantity <= 0 || item.quantity > MAX_ORDER_QUANTITY) {
+          return Response.json({ error: "Invalid product or quantity in your cart." }, { status: 400 });
+        }
+        quantities.set(item.variant_id, (quantities.get(item.variant_id) || 0) + item.quantity);
+      }
+
+      if (quantities.size > MAX_ORDER_ITEMS) {
+        return Response.json({ error: "Your cart contains too many different items." }, { status: 400 });
+      }
+
+      try {
+        const orderLines = [];
+        let subtotal = 0;
+
+        for (const [variantId, quantity] of quantities) {
+          const variant = await env.DB.prepare(`
+            SELECT v.variant_id, v.sku, v.size, v.colour, v.selling_price_lkr,
+              p.product_name,
+              COALESCE((
+                SELECT SUM(m.good_change)
+                FROM inventory_movements m
+                WHERE m.variant_id = v.variant_id
+              ), 0) AS good_stock
+            FROM product_variants v
+            JOIN products p ON p.product_id = v.product_id
+            WHERE v.variant_id = ? AND v.is_active = 1 AND p.is_active = 1
+          `).bind(variantId).first();
+
+          if (!variant) {
+            return Response.json({ error: "One of the products in your cart is no longer available." }, { status: 400 });
+          }
+          if (variant.good_stock < quantity) {
+            return Response.json({
+              error: `Not enough stock for ${variant.product_name} (${variant.size} / ${variant.colour}). Available: ${variant.good_stock}.`
+            }, { status: 409 });
+          }
+
+          const lineTotal = variant.selling_price_lkr * quantity;
+          subtotal += lineTotal;
+          orderLines.push({ ...variant, quantity, line_total: lineTotal });
+        }
+
+        if (!Number.isSafeInteger(subtotal) || subtotal <= 0) {
+          return Response.json({ error: "Invalid order total." }, { status: 400 });
+        }
+
+        // Delivery fee is not included yet; configure it before public launch.
+        const deliveryFee = 0;
+        const total = subtotal + deliveryFee;
+
+        const orderResult = await env.DB.prepare(`
+          INSERT INTO orders
+            (customer_name, phone, delivery_address, payment_method,
+             payment_status, order_status, subtotal_lkr, delivery_fee_lkr, total_lkr)
+          VALUES (?, ?, ?, ?, 'pending', 'pending', ?, ?, ?)
+        `).bind(
+          data.customer_name.trim(),
+          data.phone.trim(),
+          data.delivery_address.trim(),
+          data.payment_method,
+          subtotal,
+          deliveryFee,
+          total
+        ).run();
+
+        const orderId = orderResult.meta.last_row_id;
+        if (!orderId) throw new Error("Could not create order ID.");
+
+        try {
+          const statements = [];
+
+          for (const line of orderLines) {
+            statements.push(env.DB.prepare(`
+              INSERT INTO order_items
+                (order_id, variant_id, product_name, sku, size, colour, quantity, unit_price_lkr, line_total_lkr)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).bind(
+              orderId, line.variant_id, line.product_name, line.sku,
+              line.size, line.colour, line.quantity,
+              line.selling_price_lkr, line.line_total
+            ));
+
+            // The database trigger checks stock again when this movement is inserted.
+            statements.push(env.DB.prepare(`
+              INSERT INTO inventory_movements
+                (variant_id, movement_type, good_change, damaged_change, reference_note)
+              VALUES (?, 'sale', ?, 0, ?)
+            `).bind(
+              line.variant_id,
+              -line.quantity,
+              "Online order #" + orderId
+            ));
+          }
+
+          // D1 batch executes these statements together.
+          await env.DB.batch(statements);
+        } catch (error) {
+          // Remove the order header if the item/stock transaction fails.
+          await env.DB.prepare("DELETE FROM orders WHERE order_id = ?").bind(orderId).run();
+          throw error;
+        }
+
+        return Response.json({
+          success: true,
+          order_id: orderId,
+          total_lkr: total,
+          payment_status: "pending",
+          message: "Order placed successfully."
+        });
+      } catch (error) {
+        console.error("Checkout error:", error);
+        const message = String(error?.message || "");
+        if (message.includes("INSUFFICIENT_GOOD_STOCK")) {
+          return Response.json({ error: "Stock has just changed. Please refresh your cart and try again." }, { status: 409 });
+        }
+        return Response.json({ error: "We could not complete your order. Please try again." }, { status: 500 });
+      }
+    }
+
+    // Database test
+    if (path === "/api/test-db") {
+      if (!await verifySession(request, env.SESSION_SECRET)) return new Response("Unauthorized", { status: 401 });
       const result = await env.DB.prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
       ).all();
-
-      return Response.json({
-        success: true,
-        message: "D1 database connected successfully!",
-        tables: result.results
-      });
+      return Response.json({ success: true, tables: result.results });
     }
 
-    // Login page
-    if (url.pathname === "/admin/login" && request.method === "GET") {
-      return new Response(loginPage, {
-        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }
-      });
+    // Admin login page
+    if (path === "/admin/login" && request.method === "GET") {
+      return new Response(loginPage, { headers: pageHeaders() });
     }
 
-    // Login
-    if (url.pathname === "/api/admin/login" && request.method === "POST") {
-      if (!isSameOrigin(request, url))
-        return new Response("Invalid request origin", { status: 403 });
+    // Admin login
+    if (path === "/api/admin/login" && request.method === "POST") {
+      if (!isSameOrigin(request, url)) return new Response("Invalid request origin", { status: 403 });
 
       const ip = getClientIp(request);
-
       await env.DB.prepare(
         "DELETE FROM admin_login_attempts WHERE window_started_at < ?"
       ).bind(Date.now() - 24 * 60 * 60 * 1000).run();
 
-      if (await isLoginBlocked(env, ip))
+      if (await isLoginBlocked(env, ip)) {
         return new Response("Too many failed login attempts. Please try again after 15 minutes.", { status: 429 });
-
-      let form;
-      try {
-        form = await request.formData();
-      } catch {
-        return new Response("Invalid form submission", { status: 400 });
       }
 
-      const password = form.get("password");
+      let form;
+      try { form = await request.formData(); }
+      catch { return new Response("Invalid form submission", { status: 400 }); }
 
+      const password = form.get("password");
       if (typeof password !== "string" || password.length > 256 || password !== env.ADMIN_PASSWORD) {
         await recordFailedLogin(env, ip);
         return new Response("Incorrect password", { status: 401 });
@@ -705,7 +838,6 @@ export default {
 
       await clearLoginAttempts(env, ip);
       const session = await createSession(env.SESSION_SECRET);
-
       return new Response(null, {
         status: 303,
         headers: {
@@ -716,11 +848,9 @@ export default {
       });
     }
 
-    // Logout
-    if (url.pathname === "/api/admin/logout" && request.method === "POST") {
-      if (!isSameOrigin(request, url))
-        return new Response("Invalid request origin", { status: 403 });
-
+    // Admin logout
+    if (path === "/api/admin/logout" && request.method === "POST") {
+      if (!isSameOrigin(request, url)) return new Response("Invalid request origin", { status: 403 });
       return new Response(null, {
         status: 303,
         headers: {
@@ -732,254 +862,181 @@ export default {
     }
 
     // Create product and variants
-    if (url.pathname === "/api/admin/products" && request.method === "POST") {
-      if (!await verifySession(request, env.SESSION_SECRET))
-        return Response.json({ error: "Unauthorized." }, { status: 401 });
-
-      if (!isSameOrigin(request, url))
-        return Response.json({ error: "Invalid request origin." }, { status: 403 });
+    if (path === "/api/admin/products" && request.method === "POST") {
+      if (!await verifySession(request, env.SESSION_SECRET)) return Response.json({ error: "Unauthorized." }, { status: 401 });
+      if (!isSameOrigin(request, url)) return Response.json({ error: "Invalid request origin." }, { status: 403 });
 
       let data;
-      try {
-        data = await request.json();
-      } catch {
-        return Response.json({ error: "Invalid JSON data." }, { status: 400 });
-      }
+      try { data = await request.json(); }
+      catch { return Response.json({ error: "Invalid JSON data." }, { status: 400 }); }
 
       const validationError = validateProduct(data);
-      if (validationError)
-        return Response.json({ error: validationError }, { status: 400 });
+      if (validationError) return Response.json({ error: validationError }, { status: 400 });
 
       let productId;
-
       try {
-        const productResult = await env.DB.prepare(`
-          INSERT INTO products
-            (product_name, description, category, brand, image_url, is_active)
+        const result = await env.DB.prepare(`
+          INSERT INTO products (product_name, description, category, brand, image_url, is_active)
           VALUES (?, ?, ?, ?, ?, 1)
         `).bind(
-          data.product_name.trim(),
-          data.description.trim(),
-          data.category.trim(),
-          data.brand.trim(),
-          data.image_url.trim()
+          data.product_name.trim(), data.description.trim(), data.category.trim(),
+          data.brand.trim(), data.image_url.trim()
         ).run();
 
-        productId = productResult.meta.last_row_id;
+        productId = result.meta.last_row_id;
         if (!productId) throw new Error("Could not retrieve product ID.");
 
-        const statements = data.variants.map((variant, index) => {
-          const sku = "IK-" + String(productId).padStart(4, "0") +
-            "-" + String(index + 1).padStart(3, "0");
-
+        const statements = data.variants.map((v, i) => {
+          const sku = "IK-" + String(productId).padStart(4, "0") + "-" + String(i + 1).padStart(3, "0");
           return env.DB.prepare(`
             INSERT INTO product_variants
               (product_id, sku, size, colour, selling_price_lkr, cost_price_lkr, is_active)
             VALUES (?, ?, ?, ?, ?, ?, 1)
-          `).bind(
-            productId, sku, variant.size.trim(), variant.colour.trim(),
-            variant.selling_price_lkr, variant.cost_price_lkr
-          );
+          `).bind(productId, sku, v.size.trim(), v.colour.trim(), v.selling_price_lkr, v.cost_price_lkr);
         });
 
         await env.DB.batch(statements);
-
         return Response.json({
-          success: true,
-          message: "Product saved successfully.",
-          product_id: productId,
-          skus: data.variants.map((variant, index) =>
-            "IK-" + String(productId).padStart(4, "0") + "-" + String(index + 1).padStart(3, "0")
-          )
+          success: true, product_id: productId,
+          skus: data.variants.map((v, i) => "IK-" + String(productId).padStart(4, "0") + "-" + String(i + 1).padStart(3, "0"))
         });
       } catch (error) {
         console.error("Product save failed:", error);
-
         if (productId) {
-          try {
-            await env.DB.prepare("DELETE FROM product_variants WHERE product_id = ?").bind(productId).run();
-            await env.DB.prepare("DELETE FROM products WHERE product_id = ?").bind(productId).run();
-          } catch (cleanupError) {
-            console.error("Product cleanup failed:", cleanupError);
-          }
+          await env.DB.prepare("DELETE FROM product_variants WHERE product_id = ?").bind(productId).run();
+          await env.DB.prepare("DELETE FROM products WHERE product_id = ?").bind(productId).run();
         }
-
-        return Response.json({
-          error: "The product could not be saved. Please check your database and try again."
-        }, { status: 500 });
+        return Response.json({ error: "The product could not be saved. Please try again." }, { status: 500 });
       }
     }
 
-    // Products page
-    if (url.pathname === "/admin/products" && request.method === "GET") {
-      if (!await verifySession(request, env.SESSION_SECRET))
-        return Response.redirect(`${url.origin}/admin/login`, 303);
-
+    // Products admin page
+    if (path === "/admin/products" && request.method === "GET") {
+      if (!await verifySession(request, env.SESSION_SECRET)) return Response.redirect(`${url.origin}/admin/login`, 303);
       try {
         const result = await env.DB.prepare(`
           SELECT p.product_id, p.product_name, p.category, p.brand, p.is_active,
             COUNT(v.variant_id) AS variant_count
-          FROM products p
-          LEFT JOIN product_variants v ON p.product_id = v.product_id
+          FROM products p LEFT JOIN product_variants v ON p.product_id = v.product_id
           GROUP BY p.product_id, p.product_name, p.category, p.brand, p.is_active
           ORDER BY p.product_id DESC
         `).all();
-
         return new Response(productsPage(result.results), { headers: pageHeaders() });
       } catch (error) {
-        console.error("Products page error:", error);
-        return new Response("Unable to load products. Please check the database.", { status: 500 });
+        console.error(error);
+        return new Response("Unable to load products.", { status: 500 });
       }
     }
 
-    // -------------------- INVENTORY API --------------------
-
-    if (url.pathname === "/api/admin/inventory/movements" && request.method === "POST") {
-      if (!await verifySession(request, env.SESSION_SECRET))
-        return Response.json({ error: "Unauthorized." }, { status: 401 });
-
-      if (!isSameOrigin(request, url))
-        return Response.json({ error: "Invalid request origin." }, { status: 403 });
+    // Inventory movement API
+    if (path === "/api/admin/inventory/movements" && request.method === "POST") {
+      if (!await verifySession(request, env.SESSION_SECRET)) return Response.json({ error: "Unauthorized." }, { status: 401 });
+      if (!isSameOrigin(request, url)) return Response.json({ error: "Invalid request origin." }, { status: 403 });
 
       let data;
-      try {
-        data = await request.json();
-      } catch {
-        return Response.json({ error: "Invalid JSON data." }, { status: 400 });
-      }
+      try { data = await request.json(); }
+      catch { return Response.json({ error: "Invalid JSON data." }, { status: 400 }); }
 
-      if (!data || !Number.isSafeInteger(data.variant_id) || data.variant_id <= 0)
-        return Response.json({ error: "Select a valid product variant." }, { status: 400 });
-
-      if (!Number.isSafeInteger(data.quantity) || data.quantity <= 0 || data.quantity > 1000000)
-        return Response.json({ error: "Enter a valid quantity." }, { status: 400 });
-
-      if (typeof data.reference_note !== "string" || data.reference_note.length > 250)
-        return Response.json({ error: "The note must be 250 characters or fewer." }, { status: 400 });
+      if (!data || !Number.isSafeInteger(data.variant_id) || data.variant_id <= 0) return Response.json({ error: "Select a valid product variant." }, { status: 400 });
+      if (!Number.isSafeInteger(data.quantity) || data.quantity <= 0 || data.quantity > 1000000) return Response.json({ error: "Enter a valid quantity." }, { status: 400 });
+      if (typeof data.reference_note !== "string" || data.reference_note.length > 250) return Response.json({ error: "The note must be 250 characters or fewer." }, { status: 400 });
 
       const changes = calculateMovement(data.movement_type, data.quantity);
-      if (!changes)
-        return Response.json({ error: "Select a valid stock movement type." }, { status: 400 });
+      if (!changes) return Response.json({ error: "Select a valid stock movement type." }, { status: 400 });
 
       try {
-        const variant = await env.DB.prepare(`
-          SELECT variant_id FROM product_variants
-          WHERE variant_id = ? AND is_active = 1
-        `).bind(data.variant_id).first();
-
-        if (!variant)
-          return Response.json({ error: "The selected product variant was not found." }, { status: 404 });
+        const variant = await env.DB.prepare(
+          "SELECT variant_id FROM product_variants WHERE variant_id = ? AND is_active = 1"
+        ).bind(data.variant_id).first();
+        if (!variant) return Response.json({ error: "Product variant not found." }, { status: 404 });
 
         const current = await env.DB.prepare(`
-          SELECT
-            COALESCE(SUM(good_change), 0) AS good_stock,
-            COALESCE(SUM(damaged_change), 0) AS damaged_stock
-          FROM inventory_movements
-          WHERE variant_id = ?
+          SELECT COALESCE(SUM(good_change),0) AS good_stock,
+                 COALESCE(SUM(damaged_change),0) AS damaged_stock
+          FROM inventory_movements WHERE variant_id = ?
         `).bind(data.variant_id).first();
 
-        const newGood = current.good_stock + changes.good;
-        const newDamaged = current.damaged_stock + changes.damaged;
-
-        if (newGood < 0)
-          return Response.json({ error: "Not enough good stock for this movement." }, { status: 400 });
-
-        if (newDamaged < 0)
-          return Response.json({ error: "Not enough damaged stock to write off." }, { status: 400 });
+        if (current.good_stock + changes.good < 0) return Response.json({ error: "Not enough good stock." }, { status: 400 });
+        if (current.damaged_stock + changes.damaged < 0) return Response.json({ error: "Not enough damaged stock." }, { status: 400 });
 
         await env.DB.prepare(`
-          INSERT INTO inventory_movements
-            (variant_id, movement_type, good_change, damaged_change, reference_note)
+          INSERT INTO inventory_movements (variant_id, movement_type, good_change, damaged_change, reference_note)
           VALUES (?, ?, ?, ?, ?)
-        `).bind(
-          data.variant_id,
-          data.movement_type,
-          changes.good,
-          changes.damaged,
-          data.reference_note.trim() || null
-        ).run();
+        `).bind(data.variant_id, data.movement_type, changes.good, changes.damaged, data.reference_note.trim() || null).run();
 
-        return Response.json({
-          success: true,
-          message: "Stock movement saved.",
-          good_stock: newGood,
-          damaged_stock: newDamaged
-        });
+        return Response.json({ success: true, message: "Stock movement saved." });
       } catch (error) {
         console.error("Inventory movement error:", error);
-        return Response.json({ error: "Unable to update stock. Please try again." }, { status: 500 });
+        if (String(error?.message || "").includes("INSUFFICIENT_")) {
+          return Response.json({ error: "Stock has changed. Refresh the page and try again." }, { status: 409 });
+        }
+        return Response.json({ error: "Unable to update stock." }, { status: 500 });
       }
     }
 
     // Inventory page
-    if (url.pathname === "/admin/inventory" && request.method === "GET") {
-      if (!await verifySession(request, env.SESSION_SECRET))
-        return Response.redirect(`${url.origin}/admin/login`, 303);
-
+    if (path === "/admin/inventory" && request.method === "GET") {
+      if (!await verifySession(request, env.SESSION_SECRET)) return Response.redirect(`${url.origin}/admin/login`, 303);
       try {
-        const [variantResult, historyResult] = await Promise.all([
+        const [variants, history] = await Promise.all([
           env.DB.prepare(`
-            SELECT
-              v.variant_id, v.sku, v.size, v.colour, v.selling_price_lkr,
-              p.product_name,
-              COALESCE(SUM(m.good_change), 0) AS good_stock,
-              COALESCE(SUM(m.damaged_change), 0) AS damaged_stock
-            FROM product_variants v
-            JOIN products p ON p.product_id = v.product_id
+            SELECT v.variant_id, v.sku, v.size, v.colour, v.selling_price_lkr, p.product_name,
+              COALESCE(SUM(m.good_change),0) AS good_stock,
+              COALESCE(SUM(m.damaged_change),0) AS damaged_stock
+            FROM product_variants v JOIN products p ON p.product_id = v.product_id
             LEFT JOIN inventory_movements m ON m.variant_id = v.variant_id
             WHERE v.is_active = 1 AND p.is_active = 1
             GROUP BY v.variant_id, v.sku, v.size, v.colour, v.selling_price_lkr, p.product_name
             ORDER BY p.product_name, v.size, v.colour
           `).all(),
-
           env.DB.prepare(`
-            SELECT
-              m.movement_type, m.good_change, m.damaged_change,
-              m.reference_note, m.created_at,
+            SELECT m.movement_type, m.good_change, m.damaged_change, m.reference_note, m.created_at,
               v.sku, p.product_name
-            FROM inventory_movements m
-            JOIN product_variants v ON v.variant_id = m.variant_id
+            FROM inventory_movements m JOIN product_variants v ON v.variant_id = m.variant_id
             JOIN products p ON p.product_id = v.product_id
-            ORDER BY m.movement_id DESC
-            LIMIT 100
+            ORDER BY m.movement_id DESC LIMIT 100
           `).all()
         ]);
-
-        return new Response(
-          inventoryPage(variantResult.results, historyResult.results),
-          { headers: pageHeaders() }
-        );
+        return new Response(inventoryPage(variants.results, history.results), { headers: pageHeaders() });
       } catch (error) {
-        console.error("Inventory page error:", error);
-        return new Response(
-          "Unable to load inventory. Please check that the inventory_movements table exists.",
-          { status: 500 }
-        );
+        console.error(error);
+        return new Response("Unable to load inventory.", { status: 500 });
+      }
+    }
+
+    // Admin orders page
+    if (path === "/admin/orders" && request.method === "GET") {
+      if (!await verifySession(request, env.SESSION_SECRET)) return Response.redirect(`${url.origin}/admin/login`, 303);
+      try {
+        const result = await env.DB.prepare(`
+          SELECT order_id, customer_name, phone, payment_method, payment_status,
+            order_status, total_lkr, created_at
+          FROM orders ORDER BY order_id DESC LIMIT 200
+        `).all();
+        return new Response(ordersPage(result.results), { headers: pageHeaders() });
+      } catch (error) {
+        console.error(error);
+        return new Response("Unable to load orders.", { status: 500 });
       }
     }
 
     // Dashboard
-    if (url.pathname === "/admin" && request.method === "GET") {
-      if (!await verifySession(request, env.SESSION_SECRET))
-        return Response.redirect(`${url.origin}/admin/login`, 303);
-
+    if (path === "/admin" && request.method === "GET") {
+      if (!await verifySession(request, env.SESSION_SECRET)) return Response.redirect(`${url.origin}/admin/login`, 303);
       try {
         const [products, variants, orders, orderValue] = await Promise.all([
           env.DB.prepare("SELECT COUNT(*) AS total FROM products WHERE is_active = 1").first(),
           env.DB.prepare("SELECT COUNT(*) AS total FROM product_variants WHERE is_active = 1").first(),
           env.DB.prepare("SELECT COUNT(*) AS total FROM orders").first(),
-          env.DB.prepare("SELECT COALESCE(SUM(total_lkr), 0) AS total FROM orders").first()
+          env.DB.prepare("SELECT COALESCE(SUM(total_lkr),0) AS total FROM orders").first()
         ]);
-
         return new Response(dashboardPage({
-          products: products.total,
-          variants: variants.total,
-          orders: orders.total,
-          orderValue: orderValue.total
+          products: products.total, variants: variants.total,
+          orders: orders.total, orderValue: orderValue.total
         }), { headers: pageHeaders() });
       } catch (error) {
-        console.error("Dashboard error:", error);
-        return new Response("Unable to load dashboard data. Please check the database.", { status: 500 });
+        console.error(error);
+        return new Response("Unable to load dashboard.", { status: 500 });
       }
     }
 
