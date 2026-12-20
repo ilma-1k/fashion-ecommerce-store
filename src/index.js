@@ -697,6 +697,7 @@ function ordersPage(orders, items) {
 
 // -------------------- CUSTOMER STOREFRONT --------------------
 
+
 const shopPage = `<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -731,10 +732,16 @@ button:disabled{opacity:.5}
 .checkout textarea{min-height:80px}
 .payment-option{display:flex;gap:10px;align-items:center}
 .payment-option input{width:auto}
+.bank-details{display:none;background:#faf9f6;border:1px solid #d6c5ae;border-radius:8px;padding:18px;margin:15px 0;line-height:1.7}
+.bank-details h3{margin-top:0}
+.bank-row{padding:7px 0;border-bottom:1px solid var(--border)}
+.bank-row:last-of-type{border-bottom:0}
+.bank-row strong{display:inline-block;min-width:145px}
+.bank-note{font-size:13px;color:#665f55;margin-top:12px}
 #message{margin-top:15px;line-height:1.5}
 footer{padding:30px;text-align:center;color:var(--muted)}
 @media(max-width:850px){.products{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:560px){.products{grid-template-columns:1fr}.product img,.no-image{height:250px}}
+@media(max-width:560px){.products{grid-template-columns:1fr}.product img,.no-image{height:250px}.bank-row strong{display:block}}
 </style></head><body>
 <header><a href="/shop" class="logo">FASHION STORE</a><a href="#cart">MY CART 🛍</a></header>
 <section class="hero"><h1>Find your style.</h1>
@@ -748,10 +755,24 @@ footer{padding:30px;text-align:center;color:var(--muted)}
 <label>Full name *<input name="customer_name" required maxlength="120"></label>
 <label>Phone number *<input name="phone" required maxlength="30" placeholder="Your contact number"></label>
 <label>Delivery address *<textarea name="delivery_address" required maxlength="1000"></textarea></label>
+
 <p><strong>Choose payment method</strong></p>
 <label class="payment-option"><input type="radio" name="payment_method" value="cod" checked> Cash on Delivery</label>
 <label class="payment-option"><input type="radio" name="payment_method" value="bank_transfer"> Bank Transfer</label>
-<p style="font-size:13px;color:#777">For bank transfers, the store will provide payment instructions after your order is placed. Your payment will remain pending until verified.</p>
+
+<div id="bankDetails" class="bank-details">
+<h3>Bank Transfer Details</h3>
+<p>Please transfer the order amount to the following bank account:</p>
+<div class="bank-row"><strong>Bank:</strong> Bank of Ceylon</div>
+<div class="bank-row"><strong>Account holder:</strong> A M F ILMAA</div>
+<div class="bank-row"><strong>Account number:</strong> 0081245262</div>
+<div class="bank-row"><strong>Branch:</strong> Galle</div>
+<p class="bank-note">
+Please use your order number as the bank transfer reference.
+Your order will remain pending until the store verifies your payment.
+</p>
+</div>
+
 <button id="placeOrder" type="submit">Place Order</button>
 <div id="message" role="status"></div>
 </form></div></section></main>
@@ -763,10 +784,21 @@ const productArea=document.getElementById("products");
 const cartArea=document.getElementById("cartItems");
 const totalArea=document.getElementById("cartTotal");
 const message=document.getElementById("message");
+const bankDetails=document.getElementById("bankDetails");
+const checkoutForm=document.getElementById("checkoutForm");
 
 function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function money(v){return "LKR "+Number(v||0).toLocaleString("en-LK");}
 function saveCart(){localStorage.setItem("fashion_cart",JSON.stringify(cart));}
+
+function updatePaymentDetails(){
+  const selected=checkoutForm.elements.payment_method.value;
+  bankDetails.style.display=selected==="bank_transfer"?"block":"none";
+}
+
+checkoutForm.querySelectorAll('input[name="payment_method"]').forEach(input=>{
+  input.addEventListener("change",updatePaymentDetails);
+});
 
 function drawProducts(){
   document.getElementById("loading").style.display="none";
@@ -827,17 +859,18 @@ async function loadProducts(){
   }catch(e){document.getElementById("loading").textContent=e.message;}
 }
 
-document.getElementById("checkoutForm").onsubmit=async e=>{
+checkoutForm.onsubmit=async e=>{
   e.preventDefault();
   if(!Object.keys(cart).length){message.textContent="Your cart is empty.";return;}
   const button=document.getElementById("placeOrder");
   button.disabled=true;message.textContent="Placing your order...";
   const form=e.target;
+  const paymentMethod=form.elements.payment_method.value;
   const data={
     customer_name:form.elements.customer_name.value.trim(),
     phone:form.elements.phone.value.trim(),
     delivery_address:form.elements.delivery_address.value.trim(),
-    payment_method:form.elements.payment_method.value,
+    payment_method:paymentMethod,
     items:Object.values(cart)
   };
   try{
@@ -846,18 +879,37 @@ document.getElementById("checkoutForm").onsubmit=async e=>{
     });
     const result=await r.json();
     if(!r.ok)throw new Error(result.error||"Unable to place your order.");
+
     cart={};saveCart();
-    message.textContent="Your order #"+result.order_id+" has been placed. "+
-      (data.payment_method==="bank_transfer"?
-      "Payment is pending. The store will provide bank transfer instructions.":
-      "Please pay when your order is delivered.")+" Order total: "+money(result.total_lkr);
-    form.reset();drawCart();
-  }catch(err){message.textContent=err.message;}
-  finally{button.disabled=false;}
+
+    if(paymentMethod==="bank_transfer"){
+      message.textContent="Your order #"+result.order_id+
+        " has been placed successfully. Payment is pending. Please transfer "+
+        money(result.total_lkr)+" using the bank details below. Use order #"+
+        result.order_id+" as your transfer reference. Your payment will be marked as paid after the store verifies the transfer.";
+
+      bankDetails.style.display="block";
+    }else{
+      message.textContent="Your order #"+result.order_id+
+        " has been placed successfully. Please pay when your order is delivered. Order total: "+
+        money(result.total_lkr);
+      bankDetails.style.display="none";
+    }
+
+    form.reset();
+    updatePaymentDetails();
+    drawCart();
+  }catch(err){
+    message.textContent=err.message;
+  }finally{
+    button.disabled=false;
+  }
 };
 
+updatePaymentDetails();
 loadProducts();
 </script></body></html>`;
+
 
 // -------------------- VALIDATION --------------------
 
