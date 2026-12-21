@@ -1261,243 +1261,266 @@ function calculateMovement(type, quantity) {
         await recordFailedLogin(env, ip);
         return new Response("Incorrect password", { status: 401 });
 
-<label class="payment-option"><input type="radio" name="payment_method" value="cod" checked> Cash on Delivery</label>
-<label class="payment-option"><input type="radio" name="payment_method" value="bank_transfer"> Bank Transfer</label>
+      }
 
-<div id="bankDetails" class="bank-details">
-<h3>Bank Transfer Details</h3>
-<p>Please transfer the order amount to the following bank account:</p>
-<div class="bank-row"><strong>Bank:</strong> Bank of Ceylon</div>
-<div class="bank-row"><strong>Account holder:</strong> A M F ILMAA</div>
-<div class="bank-row"><strong>Account number:</strong> 0081245262</div>
-<div class="bank-row"><strong>Branch:</strong> Galle</div>
-<p class="bank-note">
-Please use your order number as the bank transfer reference.
-Your order will remain pending until the store verifies your payment.
-</p>
-</div>
+      await clearLoginAttempts(env, ip);
 
-<button id="placeOrder" type="submit">Place Order</button>
-<div id="message" role="status"></div>
-</form></div></section></main>
-<footer>FASHION STORE · Thank you for shopping with us.</footer>
-<script>
-let products=[];
-let cart=JSON.parse(localStorage.getItem("fashion_cart")||"{}");
-const productArea=document.getElementById("products");
-const cartArea=document.getElementById("cartItems");
-const totalArea=document.getElementById("cartTotal");
-const message=document.getElementById("message");
-const bankDetails=document.getElementById("bankDetails");
-const checkoutForm=document.getElementById("checkoutForm");
+      const session = await createSession(env.SESSION_SECRET);
 
-function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
-function money(v){return "LKR "+Number(v||0).toLocaleString("en-LK");}
-function saveCart(){localStorage.setItem("fashion_cart",JSON.stringify(cart));}
-
-function showOrderConfirmation(order){
-  const items=Array.isArray(order.items)?order.items:[];
-  const itemRows=items.map(item=>
-    '<tr><td><strong>'+esc(item.product_name)+'</strong><br><small>'+esc(item.size||"-")+' / '+esc(item.colour||"-")+'</small></td>'+
-    '<td>'+Number(item.quantity)+'</td><td>'+money(item.unit_price_lkr)+'</td><td>'+money(item.line_total_lkr)+'</td></tr>'
-  ).join("");
-  const bank=order.payment_method==="bank_transfer";
-  const paymentInstructions=bank
-    ? '<section class="info"><h2>Bank transfer instructions</h2><p>Please transfer <strong>'+money(order.total_lkr)+'</strong> to:</p>'+
-      '<p><strong>Bank:</strong> Bank of Ceylon<br><strong>Account holder:</strong> A M F ILMAA<br>'+
-      '<strong>Account number:</strong> 0081245262<br><strong>Branch:</strong> Galle</p>'+
-      '<p>Use order #'+esc(order.order_id)+' as your transfer reference. Your order will remain pending until the store verifies the payment.</p></section>'
-    : '<section class="info"><h2>Cash on delivery</h2><p>Please pay <strong>'+money(order.total_lkr)+'</strong> when your order is delivered.</p></section>';
-
-  document.title="Order #"+order.order_id+" | FASHION STORE";
-  document.body.innerHTML=[
-    '<style>',
-    '*{box-sizing:border-box}body{margin:0;background:#faf9f6;color:#24221f;font-family:Arial,sans-serif}',
-    '.confirm-wrap{max-width:850px;margin:45px auto;padding:0 18px}.brand{text-align:center;letter-spacing:3px;font-weight:bold;font-size:22px}',
-    '.success{text-align:center;background:#e9dfd1;padding:30px 20px;border-radius:12px;margin:25px 0}',
-    '.success h1{margin:0 0 10px}.panel{background:white;border:1px solid #e9e5df;border-radius:10px;padding:22px;margin:18px 0}',
-    '.details{display:grid;grid-template-columns:1fr 1fr;gap:18px}.details p{line-height:1.6;margin:6px 0}',
-    'table{width:100%;border-collapse:collapse;margin-top:15px}th,td{text-align:left;padding:12px 8px;border-bottom:1px solid #e9e5df;font-size:14px}',
-    '.totals{max-width:360px;margin:18px 0 0 auto}.total-row{display:flex;justify-content:space-between;padding:7px 0}.grand{font-size:19px;font-weight:bold;border-top:1px solid #d6c5ae;margin-top:8px;padding-top:13px}',
-    '.info{background:#faf9f6;border:1px solid #d6c5ae;border-radius:8px;padding:18px;margin-top:18px;line-height:1.7}',
-    '.actions{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin:25px 0}button{border:0;border-radius:6px;padding:13px 20px;background:#24221f;color:white;cursor:pointer;font-size:14px}.secondary{background:#e9dfd1;color:#24221f}',
-    '@media(max-width:600px){.details{grid-template-columns:1fr}th,td{font-size:12px;padding:9px 5px}}',
-    '@media print{body{background:white}.confirm-wrap{margin:0 auto}.actions{display:none}.panel{break-inside:avoid}}',
-    '</style>',
-    '<main class="confirm-wrap">',
-    '<div class="brand">FASHION STORE</div>',
-    '<section class="success"><h1>Thank you for your order!</h1><p>Your order has been placed successfully.</p><strong>Order number: #'+esc(order.order_id)+'</strong></section>',
-    '<section class="panel"><h2>Order details</h2><div class="details">',
-    '<div><strong>Customer</strong><p>'+esc(order.customer_name)+'</p><strong>Phone</strong><p>'+esc(order.phone)+'</p></div>',
-    '<div><strong>Delivery address</strong><p>'+esc(order.delivery_address)+'</p><strong>Order status</strong><p>'+esc(order.order_status||"pending")+'</p></div>',
-    '</div></section>',
-    '<section class="panel"><h2>Items ordered</h2><div style="overflow-x:auto"><table><thead><tr><th>Product</th><th>Qty</th><th>Unit price</th><th>Line total</th></tr></thead><tbody>',
-    itemRows,
-    '</tbody></table></div>',
-    '<div class="totals"><div class="total-row"><span>Subtotal</span><strong>'+money(order.subtotal_lkr)+'</strong></div>',
-    '<div class="total-row"><span>Delivery fee</span><strong>'+money(order.delivery_fee_lkr)+'</strong></div>',
-    '<div class="total-row grand"><span>Total</span><strong>'+money(order.total_lkr)+'</strong></div></div></section>',
-    '<section class="panel"><h2>Payment information</h2><p><strong>Method:</strong> '+(bank?"Bank transfer":"Cash on delivery")+'</p>',
-    '<p><strong>Payment status:</strong> '+esc(order.payment_status||"pending")+'</p>',
-    paymentInstructions,
-    '</section>',
-    '<div class="actions"><button type="button" onclick="window.print()">Print Order</button><button type="button" class="secondary" onclick="window.location.href=\'/shop\'">Continue Shopping</button></div>',
-    '<p style="text-align:center;color:#858078">FASHION STORE · Thank you for shopping with us.</p>',
-    '</main>'
-  ].join("");
-}
-
-function updatePaymentDetails(){
-  const selected=checkoutForm.elements.payment_method.value;
-  bankDetails.style.display=selected==="bank_transfer"?"block":"none";
-}
-
-checkoutForm.querySelectorAll('input[name="payment_method"]').forEach(input=>{
-  input.addEventListener("change",updatePaymentDetails);
-});
-
-function drawProducts(){
-  document.getElementById("loading").style.display="none";
-  if(!products.length){productArea.innerHTML="<p>Our collection is being prepared. Please check again soon.</p>";return;}
-  productArea.innerHTML=products.map(p=>{
-    const available=p.variants.filter(v=>v.good_stock>0);
-    const image=p.image_url?
-      '<img src="'+esc(p.image_url)+'" alt="'+esc(p.product_name)+'" loading="lazy">':
-      '<div class="no-image">FASHION STORE</div>';
-    const options=available.map(v=>'<option value="'+v.variant_id+'">'+esc(v.size)+' / '+esc(v.colour)+' — '+money(v.selling_price_lkr)+' ('+v.good_stock+' available)</option>').join("");
-    return '<article class="product">'+image+'<div class="product-info"><h3>'+esc(p.product_name)+'</h3>'+
-      '<p>'+esc(p.description||"")+'</p><p>'+esc(p.category)+'</p>'+
-      (available.length?
-      '<select id="variant-'+p.product_id+'">'+options+'</select><button type="button" onclick="addToCart('+p.product_id+')">Add to Cart</button>':
-      '<p>Currently out of stock</p>')+'</div></article>';
-  }).join("");
-}
-
-function addToCart(productId){
-  const select=document.getElementById("variant-"+productId);
-  if(!select)return;
-  const id=select.value;
-  const product=products.find(p=>p.product_id===productId);
-  const variant=product.variants.find(v=>v.variant_id===Number(id));
-  if(!variant)return;
-  const existing=cart[id]?cart[id].quantity:0;
-  if(existing>=variant.good_stock){alert("You cannot add more than the available stock.");return;}
-  cart[id]={variant_id:variant.variant_id,quantity:existing+1};
-  saveCart();drawCart();
-}
-
-function drawCart(){
-  const entries=Object.values(cart);
-  if(!entries.length){cartArea.textContent="Your cart is empty.";totalArea.textContent="Total: LKR 0";return;}
-  let total=0;
-  cartArea.innerHTML=entries.map(item=>{
-    let v=null,p=null;
-    for(const product of products){
-      const found=product.variants.find(x=>x.variant_id===item.variant_id);
-      if(found){v=found;p=product;break;}
+      return new Response(null, {
+        status: 303,
+        headers: {
+          "Location": "/admin",
+          "Cache-Control": "no-store",
+          "Set-Cookie": `admin_session=${session}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=28800`
+        }
+      });
     }
-    if(!v)return "";
-    const line=v.selling_price_lkr*item.quantity;total+=line;
-    return '<div class="cart-row"><div><strong>'+esc(p.product_name)+'</strong><br>'+
-      esc(v.size)+' / '+esc(v.colour)+' · '+money(v.selling_price_lkr)+' × '+item.quantity+
-      '</div><div><strong>'+money(line)+'</strong><br><button type="button" onclick="removeItem('+v.variant_id+')">Remove</button></div></div>';
-  }).join("");
-  totalArea.textContent="Total: "+money(total);
-}
 
-function removeItem(id){delete cart[id];saveCart();drawCart();}
+    // Admin logout
+    if (path === "/api/admin/logout" && request.method === "POST") {
+      if (!isSameOrigin(request, url)) return new Response("Invalid request origin", { status: 403 });
 
-async function loadProducts(){
-  try{
-    const r=await fetch("/api/shop/products");
-    if(!r.ok)throw new Error("Could not load products.");
-    products=await r.json();drawProducts();drawCart();
-  }catch(e){document.getElementById("loading").textContent=e.message;}
-}
-
-checkoutForm.onsubmit=async e=>{
-  e.preventDefault();
-  if(!Object.keys(cart).length){message.textContent="Your cart is empty.";return;}
-  const button=document.getElementById("placeOrder");
-  button.disabled=true;message.textContent="Placing your order...";
-  const form=e.target;
-  const paymentMethod=form.elements.payment_method.value;
-  const data={
-    customer_name:form.elements.customer_name.value.trim(),
-    phone:form.elements.phone.value.trim(),
-    delivery_address:form.elements.delivery_address.value.trim(),
-    payment_method:paymentMethod,
-    items:Object.values(cart)
-  };
-  try{
-    const r=await fetch("/api/shop/checkout",{
-      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)
-    });
-    const result=await r.json();
-    if(!r.ok)throw new Error(result.error||"Unable to place your order.");
-
-    cart={};saveCart();
-    showOrderConfirmation(result);
-  }catch(err){
-    message.textContent=err.message;
-  }finally{
-    button.disabled=false;
-  }
-};
-
-updatePaymentDetails();
-loadProducts();
-</script></body></html>`;
-
-
-// -------------------- VALIDATION --------------------
-
-function validateProduct(data) {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return "Invalid product information.";
-  if (typeof data.product_name !== "string" || !data.product_name.trim() || data.product_name.length > 150) return "Enter a valid product name.";
-  if (typeof data.category !== "string" || !data.category.trim() || data.category.length > 100) return "Select a valid category.";
-  if (typeof data.brand !== "string" || data.brand.length > 100) return "Brand must be 100 characters or fewer.";
-  if (typeof data.description !== "string" || data.description.length > 2000) return "Description must be 2000 characters or fewer.";
-  if (typeof data.image_url !== "string" || data.image_url.length > 1000) return "Invalid image URL.";
-
-  if (data.image_url) {
-    try {
-      if (new URL(data.image_url).protocol !== "https:") return "Image URLs must use HTTPS.";
-    } catch {
-      return "Enter a valid image URL.";
+      return new Response(null, {
+        status: 303,
+        headers: {
+          "Location": "/admin/login",
+          "Cache-Control": "no-store",
+          "Set-Cookie": "admin_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
+        }
+      });
     }
-  }
 
-  if (!Array.isArray(data.variants) || data.variants.length < 1 || data.variants.length > 50) {
-    return "Add between 1 and 50 product variants.";
-  }
+    // Create product and variants
+    if (path === "/api/admin/products" && request.method === "POST") {
+      if (!await verifySession(request, env.SESSION_SECRET)) return Response.json({ error: "Unauthorized." }, { status: 401 });
+      if (!isSameOrigin(request, url)) return Response.json({ error: "Invalid request origin." }, { status: 403 });
 
-  const combinations = new Set();
+      let data;
+      try {
+        data = await request.json();
+      } catch {
+        return Response.json({ error: "Invalid JSON data." }, { status: 400 });
+      }
 
-  for (const v of data.variants) {
-    if (!v || typeof v.size !== "string" || !v.size.trim() || v.size.length > 40) return "Every variant needs a valid size.";
-    if (typeof v.colour !== "string" || !v.colour.trim() || v.colour.length > 50) return "Every variant needs a valid colour.";
-    if (!Number.isSafeInteger(v.selling_price_lkr) || v.selling_price_lkr <= 0) return "Selling prices must be positive whole numbers.";
-    if (v.cost_price_lkr !== null && (!Number.isSafeInteger(v.cost_price_lkr) || v.cost_price_lkr < 0)) return "Cost prices must be zero or positive whole numbers.";
+      const validationError = validateProduct(data);
+      if (validationError) return Response.json({ error: validationError }, { status: 400 });
 
-    const key = v.size.trim().toLowerCase() + "|" + v.colour.trim().toLowerCase();
-    if (combinations.has(key)) return "Duplicate size and colour combination.";
-    combinations.add(key);
-  }
+      let productId;
 
-  return null;
-}
+      try {
+        const result = await env.DB.prepare(`
+          INSERT INTO products (product_name, description, category, brand, image_url, is_active)
+          VALUES (?, ?, ?, ?, ?, 1)
+        `).bind(
+          data.product_name.trim(),
+          data.description.trim(),
+          data.category.trim(),
+          data.brand.trim(),
+          data.image_url.trim()
+        ).run();
 
-function calculateMovement(type, quantity) {
-  switch (type) {
-    case "opening_stock":
-    case "stock_received": return { good: quantity, damaged: 0 };
-    case "mark_damaged": return { good: -quantity, damaged: quantity };
-    case "damaged_writeoff": return { good: 0, damaged: -quantity };
-    case "sale": return { good: -quantity, damaged: 0 };
-    default: return null;
-  }
-}
+        productId = result.meta.last_row_id;
+        if (!productId) throw new Error("Could not retrieve product ID.");
+
+        const statements = data.variants.map((v, i) => {
+          const sku = "IK-" + String(productId).padStart(4, "0") + "-" + String(i + 1).padStart(3, "0");
+
+          return env.DB.prepare(`
+            INSERT INTO product_variants
+              (product_id, sku, size, colour, selling_price_lkr, cost_price_lkr, is_active)
+            VALUES (?, ?, ?, ?, ?, ?, 1)
+          `).bind(
+            productId, sku, v.size.trim(), v.colour.trim(),
+            v.selling_price_lkr, v.cost_price_lkr
+          );
+        });
+
+        await env.DB.batch(statements);
+
+        return Response.json({
+          success: true,
+          product_id: productId,
+          skus: data.variants.map((v, i) =>
+            "IK-" + String(productId).padStart(4, "0") + "-" + String(i + 1).padStart(3, "0")
+          )
+        });
+      } catch (error) {
+        console.error("Product save failed:", error);
+
+        if (productId) {
+          await env.DB.prepare("DELETE FROM product_variants WHERE product_id = ?").bind(productId).run();
+          await env.DB.prepare("DELETE FROM products WHERE product_id = ?").bind(productId).run();
+        }
+
+        return Response.json({ error: "The product could not be saved. Please try again." }, { status: 500 });
+      }
+    }
+
+    // -------------------- PRODUCT DETAILS API --------------------
+
+    if (path === "/api/admin/products/details" && request.method === "GET") {
+      if (!await verifySession(request, env.SESSION_SECRET)) {
+        return Response.json({ error: "Unauthorized." }, { status: 401 });
+      }
+
+      const id = Number(url.searchParams.get("id"));
+
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        return Response.json({ error: "Invalid product ID." }, { status: 400 });
+      }
+
+      try {
+        const product = await env.DB.prepare(`
+          SELECT product_id, product_name, description, category,
+                 brand, image_url, is_active
+          FROM products
+          WHERE product_id = ?
+        `).bind(id).first();
+
+        if (!product) {
+          return Response.json({ error: "Product not found." }, { status: 404 });
+        }
+
+        const variants = await env.DB.prepare(`
+          SELECT
+            v.variant_id, v.sku, v.size, v.colour,
+            v.selling_price_lkr, v.cost_price_lkr, v.is_active,
+            COALESCE(SUM(m.good_change), 0) AS good_stock,
+            COALESCE(SUM(m.damaged_change), 0) AS damaged_stock
+          FROM product_variants v
+          LEFT JOIN inventory_movements m ON m.variant_id = v.variant_id
+          WHERE v.product_id = ?
+          GROUP BY v.variant_id
+          ORDER BY v.variant_id
+        `).bind(id).all();
+
+        return Response.json({
+          product,
+          variants: variants.results
+        }, {
+          headers: { "Cache-Control": "no-store" }
+        });
+      } catch (error) {
+        console.error("Product details error:", error);
+        return Response.json({ error: "Unable to load product details." }, { status: 500 });
+      }
+    }
+
+    // -------------------- UPDATE PRODUCT API --------------------
+
+    if (path === "/api/admin/products/update" && request.method === "POST") {
+      if (!await verifySession(request, env.SESSION_SECRET)) {
+        return Response.json({ error: "Unauthorized." }, { status: 401 });
+      }
+
+      if (!isSameOrigin(request, url)) {
+        return Response.json({ error: "Invalid request origin." }, { status: 403 });
+      }
+
+      try {
+        const data = await request.json();
+        const id = Number(data.product_id);
+
+        if (!Number.isSafeInteger(id) || id <= 0) {
+          return Response.json({ error: "Invalid product ID." }, { status: 400 });
+        }
+
+        if (!Array.isArray(data.variants) || data.variants.length < 1 || data.variants.length > 50) {
+          return Response.json({ error: "Add between 1 and 50 variants." }, { status: 400 });
+        }
+
+        const normalizedVariants = data.variants.map(v => ({
+          size: v.size,
+          colour: v.colour,
+          selling_price_lkr: v.selling_price_lkr,
+          cost_price_lkr: v.cost_price_lkr
+        }));
+
+        const validationError = validateProduct({
+          product_name: data.product_name,
+          category: data.category,
+          brand: data.brand,
+          description: data.description,
+          image_url: data.image_url,
+          variants: normalizedVariants
+        });
+
+        if (validationError) {
+          return Response.json({ error: validationError }, { status: 400 });
+        }
+
+        for (const v of data.variants) {
+          if (v.is_active !== undefined && typeof v.is_active !== "boolean") {
+            return Response.json({ error: "Invalid variant status." }, { status: 400 });
+          }
+
+          if (v.variant_id !== null && v.variant_id !== undefined &&
+              (!Number.isSafeInteger(Number(v.variant_id)) || Number(v.variant_id) <= 0)) {
+            return Response.json({ error: "Invalid variant ID." }, { status: 400 });
+          }
+        }
+
+        const product = await env.DB.prepare(
+          "SELECT product_id FROM products WHERE product_id = ?"
+        ).bind(id).first();
+
+        if (!product) {
+          return Response.json({ error: "Product not found." }, { status: 404 });
+        }
+
+        const existingResult = await env.DB.prepare(`
+          SELECT variant_id, sku
+          FROM product_variants
+          WHERE product_id = ?
+        `).bind(id).all();
+
+        const existing = existingResult.results;
+        const existingIds = new Set(existing.map(v => Number(v.variant_id)));
+        const submittedIds = new Set();
+
+        for (const v of data.variants) {
+          if (v.variant_id !== null && v.variant_id !== undefined) {
+            const variantId = Number(v.variant_id);
+
+            if (!existingIds.has(variantId) || submittedIds.has(variantId)) {
+              return Response.json({
+                error: "A submitted variant does not belong to this product."
+              }, { status: 400 });
+            }
+
+            submittedIds.add(variantId);
+          }
+        }
+
+        let nextSkuNumber = Math.max(
+          0,
+          ...existing.map(v => {
+            const parts = String(v.sku).split("-");
+            return Number(parts[parts.length - 1]) || 0;
+          })
+        ) + 1;
+
+        const statements = [];
+
+        statements.push(env.DB.prepare(`
+          UPDATE products
+          SET product_name = ?,
+              description = ?,
+              category = ?,
+              brand = ?,
+              image_url = ?
+          WHERE product_id = ?
+        `).bind(
+          data.product_name.trim(),
+          data.description || "",
+          data.category.trim(),
+          data.brand || "",
+          data.image_url || "",
+          id
+        ));
+
+        for (const v of data.variants) {
 
           if (v.variant_id !== null && v.variant_id !== undefined) {
             statements.push(env.DB.prepare(`
