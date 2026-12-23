@@ -3,1963 +3,1002 @@ const encoder = new TextEncoder();
 
 const MAX_LOGIN_ATTEMPTS = 5;
 const LOCKOUT_DURATION = 15 * 60 * 1000;
+const SESSION_DURATION = 8 * 60 * 60 * 1000;
 const MAX_ORDER_ITEMS = 30;
 const MAX_ORDER_QUANTITY = 100;
+const DELIVERY_FEE_LKR = 0;
 
-// -------------------- SECURITY --------------------
+const BANK_DETAILS = {
+  bank: "Bank of Ceylon",
+  holder: "A M F ILMAA",
+  account: "0081245262",
+  branch: "Galle"
+};
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" }
+  });
+}
+
+function html(content, status = 200) {
+  return new Response(content, {
+    status,
+    headers: { "Content-Type": "text/html; charset=utf-8" }
+  });
+}
 
 function base64url(bytes) {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
 function fromBase64url(value) {
-  const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
-  const padded = base64 + "=".repeat((4 - base64.length % 4) % 4);
+  const normal = value.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = normal + "=".repeat((4 - normal.length % 4) % 4);
   return Uint8Array.from(atob(padded), c => c.charCodeAt(0));
 }
 
 async function sign(value, secret) {
   const key = await crypto.subtle.importKey(
-    "raw", encoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"]
   );
-  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(value));
-  return base64url(new Uint8Array(signature));
-}
-
-function constantTimeEqual(a, b) {
-  if (a.length !== b.length) return false;
-  let difference = 0;
-  for (let i = 0; i < a.length; i++) difference |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return difference === 0;
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(value)));
 }
 
 async function createSession(secret) {
   const payload = base64url(encoder.encode(JSON.stringify({
-    exp: Date.now() + 8 * 60 * 60 * 1000
+    admin: true,
+    expires: Date.now() + SESSION_DURATION
   })));
-  return `${payload}.${await sign(payload, secret)}`;
+  const signature = base64url(await sign(payload, secret));
+  return payload + "." + signature;
 }
 
-async function verifySession(request, secret) {
-  const cookie = request.headers.get("Cookie") || "";
-  const match = cookie.match(/(?:^|;\s*)admin_session=([^;]+)/);
-  if (!match) return false;
+async function verifySession(token, secret) {
+  if (!token || !secret) return false;
+
+  const parts = token.split(".");
+  if (parts.length !== 2) return false;
 
   try {
-    const parts = match[1].split(".");
-    if (parts.length !== 2) return false;
-    const [payload, signature] = parts;
-    if (!payload || !signature) return false;
-    if (!constantTimeEqual(signature, await sign(payload, secret))) return false;
-    const data = JSON.parse(new TextDecoder().decode(fromBase64url(payload)));
-    return Number.isFinite(data.exp) && data.exp > Date.now();
+    const expected = await sign(parts[0], secret);
+    const supplied = fromBase64url(parts[1]);
+
+    if (expected.length !== supplied.length) return false;
+
+    let difference = 0;
+    for (let i = 0; i < expected.length; i++) {
+      difference |= expected[i] ^ supplied[i];
+    }
+    if (difference !== 0) return false;
+
+    const payload = JSON.parse(new TextDecoder().decode(fromBase64url(parts[0])));
+    return payload.admin === true && payload.expires > Date.now();
   } catch {
     return false;
   }
 }
 
-function isSameOrigin(request, url) {
-  return request.headers.get("Origin") === url.origin;
+function cookie(request, name) {
+  const header = request.headers.get("Cookie") || "";
+  const match = header.match(new RegExp("(?:^|;\\s*)" + name + "=([^;]+)"));
+  return match ? match[1] : "";
 }
 
-function getClientIp(request) {
-  return request.headers.get("CF-Connecting-IP") || "unknown";
+function sessionCookie(token) {
+  return `admin_session=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${SESSION_DURATION / 1000}`;
 }
 
-async function isLoginBlocked(env, ip) {
-  const result = await env.DB.prepare(
+function clearSessionCookie() {
+  return "admin_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0";
+}
+
+function safeNumber(value, min = 0, max = 100000000) {
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < min || number > max) return null;
+  return number;
+}
+
+function escapeHTML(value) {
+  return String(value ?? "").replace(/[&<>"']/g, char => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  })[char]);
+}
+
+async function readJSON(request) {
+  try {
+    return await request.json();
+  } catch {
+    return null;
+  }
+}
+
+function corsHeaders() {
+  return {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin"
+  };
+}
+
+async function requireAdmin(request, env) {
+  const token = cookie(request, "admin_session");
+  return await verifySession(token, env.SESSION_SECRET);
+}
+
+async function loginAdmin(request, env) {
+  if (!env.ADMIN_PASSWORD || !env.SESSION_SECRET) {
+    return json({ error: "Admin secrets are not configured." }, 500);
+  }
+
+  const body = await readJSON(request);
+  if (!body || typeof body.password !== "string") {
+    return json({ error: "Enter your password." }, 400);
+  }
+
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const now = Date.now();
+
+  const record = await env.DB.prepare(
     "SELECT attempts, window_started_at FROM admin_login_attempts WHERE ip_address = ?"
   ).bind(ip).first();
 
-  return !!result &&
-    result.attempts >= MAX_LOGIN_ATTEMPTS &&
-    Date.now() - result.window_started_at < LOCKOUT_DURATION;
-}
+  if (record && record.attempts >= MAX_LOGIN_ATTEMPTS &&
+      now - record.window_started_at < LOCKOUT_DURATION) {
+    return json({ error: "Too many attempts. Try again in 15 minutes." }, 429);
+  }
 
-async function recordFailedLogin(env, ip) {
-  const now = Date.now();
+  const passwordBytes = encoder.encode(body.password);
+  const expectedBytes = encoder.encode(env.ADMIN_PASSWORD);
+  let mismatch = passwordBytes.length ^ expectedBytes.length;
 
-  await env.DB.prepare(`
-    INSERT INTO admin_login_attempts (ip_address, attempts, window_started_at)
-    VALUES (?, 1, ?)
-    ON CONFLICT(ip_address) DO UPDATE SET
-      attempts = CASE WHEN ? - window_started_at >= ? THEN 1 ELSE attempts + 1 END,
-      window_started_at = CASE WHEN ? - window_started_at >= ? THEN ? ELSE window_started_at END
-  `).bind(ip, now, now, LOCKOUT_DURATION, now, LOCKOUT_DURATION, now).run();
-}
+  const maxLength = Math.max(passwordBytes.length, expectedBytes.length);
+  for (let i = 0; i < maxLength; i++) {
+    mismatch |= (passwordBytes[i] || 0) ^ (expectedBytes[i] || 0);
+  }
 
-async function clearLoginAttempts(env, ip) {
+  if (mismatch !== 0) {
+    if (!record || now - record.window_started_at >= LOCKOUT_DURATION) {
+      await env.DB.prepare(
+        `INSERT INTO admin_login_attempts (ip_address, attempts, window_started_at)
+         VALUES (?, 1, ?)
+         ON CONFLICT(ip_address) DO UPDATE SET attempts = 1, window_started_at = excluded.window_started_at`
+      ).bind(ip, now).run();
+    } else {
+      await env.DB.prepare(
+        "UPDATE admin_login_attempts SET attempts = attempts + 1 WHERE ip_address = ?"
+      ).bind(ip).run();
+    }
+
+    return json({ error: "Incorrect password." }, 401);
+  }
+
   await env.DB.prepare(
     "DELETE FROM admin_login_attempts WHERE ip_address = ?"
   ).bind(ip).run();
+
+  const token = await createSession(env.SESSION_SECRET);
+
+  return new Response(JSON.stringify({ success: true }), {
+    headers: {
+      "Content-Type": "application/json",
+      "Set-Cookie": sessionCookie(token),
+      ...corsHeaders()
+    }
+  });
 }
 
-// -------------------- HELPERS --------------------
+async function getProducts(env, includeInactive = false) {
+  const result = await env.DB.prepare(`
+    SELECT
+      p.product_id,
+      p.product_name,
+      p.description,
+      p.category,
+      p.brand,
+      p.image_url,
+      p.is_active,
+      p.created_at,
+      v.variant_id,
+      v.sku,
+      v.size,
+      v.colour,
+      v.selling_price_lkr,
+      v.cost_price_lkr,
+      v.is_active AS variant_active,
+      COALESCE((
+        SELECT SUM(m.good_change)
+        FROM inventory_movements m
+        WHERE m.variant_id = v.variant_id
+      ), 0) AS good_stock,
+      COALESCE((
+        SELECT SUM(m.damaged_change)
+        FROM inventory_movements m
+        WHERE m.variant_id = v.variant_id
+      ), 0) AS damaged_stock
+    FROM products p
+    LEFT JOIN product_variants v ON v.product_id = p.product_id
+    ${includeInactive ? "" : "WHERE p.is_active = 1 AND (v.is_active = 1 OR v.variant_id IS NULL)"}
+    ORDER BY p.product_id DESC, v.variant_id
+  `).all();
 
-function escapeHtml(value) {
-  return String(value ?? "").replace(/[&<>"']/g, character => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-  })[character]);
+  const grouped = new Map();
+
+  for (const row of result.results || []) {
+    if (!grouped.has(row.product_id)) {
+      grouped.set(row.product_id, {
+        product_id: row.product_id,
+        product_name: row.product_name,
+        description: row.description,
+        category: row.category,
+        brand: row.brand,
+        image_url: row.image_url,
+        is_active: row.is_active,
+        created_at: row.created_at,
+        variants: []
+      });
+    }
+
+    if (row.variant_id) {
+      grouped.get(row.product_id).variants.push({
+        variant_id: row.variant_id,
+        sku: row.sku,
+        size: row.size,
+        colour: row.colour,
+        selling_price_lkr: row.selling_price_lkr,
+        cost_price_lkr: row.cost_price_lkr,
+        is_active: row.variant_active,
+        good_stock: row.good_stock,
+        damaged_stock: row.damaged_stock
+      });
+    }
+  }
+
+  return Array.from(grouped.values());
 }
 
-function money(value) {
-  return new Intl.NumberFormat("en-LK", {
-    style: "currency",
-    currency: "LKR",
-    maximumFractionDigits: 0
-  }).format(value || 0);
-}
+async function getDashboard(env) {
+  const products = await env.DB.prepare(
+    "SELECT COUNT(*) AS total FROM products WHERE is_active = 1"
+  ).first();
 
-function pageHeaders() {
+  const variants = await env.DB.prepare(
+    "SELECT COUNT(*) AS total FROM product_variants WHERE is_active = 1"
+  ).first();
+
+  const orders = await env.DB.prepare(`
+    SELECT
+      COUNT(*) AS total,
+      SUM(CASE WHEN order_status = 'pending' THEN 1 ELSE 0 END) AS pending,
+      SUM(CASE WHEN order_status = 'completed' THEN 1 ELSE 0 END) AS completed,
+      SUM(CASE WHEN order_status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
+      SUM(CASE WHEN order_status != 'cancelled' THEN total_lkr ELSE 0 END) AS order_value
+    FROM orders
+  `).first();
+
   return {
-    "Content-Type": "text/html; charset=utf-8",
-    "Cache-Control": "no-store"
+    products: products.total || 0,
+    variants: variants.total || 0,
+    totalOrders: orders.total || 0,
+    pendingOrders: orders.pending || 0,
+    completedOrders: orders.completed || 0,
+    cancelledOrders: orders.cancelled || 0,
+    orderValue: orders.order_value || 0
   };
 }
 
-const sharedStyles = `
-:root{--ivory:#faf9f6;--beige:#e9dfd1;--black:#24221f;--muted:#858078;--border:#e9e5df}
-*{box-sizing:border-box}
-body{margin:0;background:var(--ivory);color:var(--black);font-family:Arial,sans-serif}
-.layout{display:flex;min-height:100vh}
-.sidebar{width:235px;background:var(--black);color:white;padding:28px 18px;flex-shrink:0}
-.brand{font-size:20px;letter-spacing:2px}
-.brand-sub{color:#c9bca9;font-size:10px;letter-spacing:3px}
-.nav-title{color:#a9a39a;font-size:10px;margin:35px 12px 12px}
-.nav a{display:block;color:#d8d4ce;text-decoration:none;padding:13px 12px;border-radius:7px;font-size:14px}
-.nav a.active,.nav a:hover{background:#49443d;color:white}
-.main{flex:1;min-width:0;padding:30px 4%}
-.subtitle{color:var(--muted);font-size:14px}
-.panel{background:white;border:1px solid var(--border);border-radius:10px;padding:22px;margin-top:25px}
-input,select,textarea{width:100%;padding:11px;border:1px solid #d6c5ae;border-radius:6px;margin-top:7px;font:inherit}
-label{display:block;font-size:13px;margin-bottom:15px}
-textarea{min-height:75px;resize:vertical}
-.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px}
-button{background:var(--black);color:white;border:0;border-radius:6px;padding:12px 17px;cursor:pointer}
-button:disabled{opacity:.55;cursor:not-allowed}
-.secondary{background:var(--beige);color:var(--black)}
-table{width:100%;border-collapse:collapse;margin-top:15px}
-th,td{text-align:left;padding:12px 8px;border-bottom:1px solid var(--border);font-size:13px}
-th{color:var(--muted)}
-.table-wrap{overflow-x:auto}
-.logout-button{background:#49443d}
-@media(max-width:700px){
-.layout{display:block}.sidebar{width:100%;padding:20px}
-.nav{display:flex;overflow-x:auto;gap:5px}.nav a{white-space:nowrap}
-.grid{grid-template-columns:1fr}.main{padding:22px 15px}
-}`;
+async function createProduct(request, env) {
+  const body = await readJSON(request);
+  if (!body || !body.product_name || !body.category) {
+    return json({ error: "Product name and category are required." }, 400);
+  }
 
-function sidebar(active) {
-  const links = [
-    ["/admin", "Overview", "overview"],
-    ["/admin/products", "Products", "products"],
-    ["/admin/inventory", "Inventory", "inventory"],
-    ["/admin/orders", "Orders", "orders"]
+  if (!Array.isArray(body.variants) || body.variants.length === 0) {
+    return json({ error: "Add at least one product variant." }, 400);
+  }
+
+  if (body.variants.length > 100) {
+    return json({ error: "Too many variants." }, 400);
+  }
+
+  const statements = [
+    env.DB.prepare(`
+      INSERT INTO products
+      (product_name, description, category, brand, image_url)
+      VALUES (?, ?, ?, ?, ?)
+    `).bind(
+      String(body.product_name).trim(),
+      body.description || "",
+      body.category,
+      body.brand || "",
+      body.image_url || ""
+    )
   ];
 
-  return `
-  <aside class="sidebar">
-    <div class="brand">FASHION STORE</div>
-    <div class="brand-sub">ADMINISTRATION</div>
-    <div class="nav-title">MAIN MENU</div>
-    <nav class="nav">
-      ${links.map(([href, label, key]) =>
-        `<a class="${active === key ? "active" : ""}" href="${href}">${label}</a>`
-      ).join("")}
-    </nav>
-    <div class="nav-title">ACCOUNT</div>
-    <form method="POST" action="/api/admin/logout">
-      <button class="logout-button" type="submit">Logout</button>
-    </form>
-  </aside>`;
-}
+  const inserted = await env.DB.batch(statements);
+  const productId = inserted[0]?.meta?.last_row_id;
 
-// -------------------- LOGIN --------------------
+  if (!productId) return json({ error: "Could not create product." }, 500);
 
-const loginPage = `
-<!DOCTYPE html><html><head><meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Fashion Store Admin</title>
-<style>
-body{margin:0;background:#faf9f6;font-family:Arial;display:grid;place-items:center;min-height:100vh;color:#24221f}
-.login-box{background:white;padding:35px;border-radius:12px;width:min(340px,85%);border:1px solid #e9e5df}
-input{width:100%;padding:12px;border:1px solid #d6c5ae;border-radius:6px;box-sizing:border-box}
-label{display:block;margin:20px 0 8px}
-button{width:100%;margin-top:20px;padding:12px;background:#24221f;color:white;border:0;border-radius:6px}
-</style></head><body>
-<div class="login-box"><h1>FASHION STORE</h1><p>Administrator Login</p>
-<form method="POST" action="/api/admin/login">
-<label>Admin Password</label><input type="password" name="password" required maxlength="256">
-<button type="submit">Login</button></form></div></body></html>`;
+  const variantStatements = [];
 
-// -------------------- DASHBOARD --------------------
+  for (const variant of body.variants) {
+    const price = safeNumber(variant.selling_price_lkr, 1);
+    const cost = variant.cost_price_lkr === "" || variant.cost_price_lkr == null
+      ? null : safeNumber(variant.cost_price_lkr);
 
-function dashboardPage(data) {
-  return `<!DOCTYPE html><html><head><meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Fashion Store Dashboard</title><style>
-  ${sharedStyles}
-  .welcome{background:var(--beige);border-radius:12px;padding:27px;margin-bottom:28px}
-  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:16px}
-  .card{background:white;border:1px solid var(--border);border-radius:10px;padding:21px}
-  .card-label{color:var(--muted);font-size:12px}
-  .card-value{font-size:25px;font-weight:600;margin:17px 0}
-  </style></head><body><div class="layout">
-  ${sidebar("overview")}<main class="main">
-  <h1>Dashboard Overview</h1>
-  <section class="welcome"><h2>Welcome to your store.</h2>
-  <p>Manage your products, stock and orders from one place.</p></section>
-  <h2>Business Overview</h2><section class="cards">
-  <div class="card"><div class="card-label">TOTAL PRODUCTS</div><div class="card-value">${data.products}</div></div>
-  <div class="card"><div class="card-label">PRODUCT VARIANTS</div><div class="card-value">${data.variants}</div></div>
-  <div class="card"><div class="card-label">TOTAL ORDERS</div><div class="card-value">${data.totalOrders}</div></div>
-  <div class="card"><div class="card-label">PENDING ORDERS</div><div class="card-value">${data.pendingOrders}</div></div>
-  <div class="card"><div class="card-label">COMPLETED ORDERS</div><div class="card-value">${data.completedOrders}</div></div>
-  <div class="card"><div class="card-label">CANCELLED ORDERS</div><div class="card-value">${data.cancelledOrders}</div></div>
-  <div class="card"><div class="card-label">ORDER VALUE (EXCL. CANCELLED)</div><div class="card-value">${money(data.orderValue)}</div></div>
-  </section></main></div></body></html>`;
-}
-
-// -------------------- PRODUCTS ADMIN PAGE --------------------
-
-function productsPage(products) {
-  const rows = products.map(p => `
-    <tr>
-      <td>${escapeHtml(p.product_name)}</td>
-      <td>${escapeHtml(p.category)}</td>
-      <td>${escapeHtml(p.brand || "-")}</td>
-      <td>${p.variant_count}</td>
-      <td>${p.is_active ? "Active" : "Inactive"}</td>
-      <td>
-        <button type="button" class="secondary" onclick="editProduct(${p.product_id})">Edit</button>
-        <button type="button" onclick="changeProductStatus(${p.product_id},${p.is_active ? 0 : 1})">
-          ${p.is_active ? "Deactivate" : "Reactivate"}
-        </button>
-      </td>
-    </tr>`).join("");
-
-  return `<!DOCTYPE html><html><head><meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Products | Fashion Store</title><style>
-  ${sharedStyles}
-  .variant{border:1px solid var(--border);border-radius:8px;padding:15px;margin:15px 0}
-  .remove{background:#8b3434;padding:8px 12px}
-  .edit-panel{display:none}
-  </style></head><body><div class="layout">
-  ${sidebar("products")}<main class="main">
-  <h1>Products</h1>
-  <p class="subtitle">Add and manage your clothing collection.</p>
-
-  <section class="panel">
-  <h2>Add a New Product</h2>
-  <form id="productForm">
-  <div class="grid">
-  <label>Product Name *<input name="product_name" required maxlength="150"></label>
-  <label>Category *<select name="category" required>
-
-  ${sidebar("products")}<main class="main">
-  <h1>Products</h1>
-  <p class="subtitle">Add and manage your clothing collection.</p>
-
-  <section class="panel">
-  <h2>Add a New Product</h2>
-  <form id="productForm">
-  <div class="grid">
-  <label>Product Name *<input name="product_name" required maxlength="150"></label>
-  <label>Category *<select name="category" required>
-  <option value="">Select category</option><option>Men</option>
-  <option>Women</option><option>Kids</option>
-  <option>Accessories</option><option>Other</option></select></label>
-  <label>Brand<input name="brand" maxlength="100"></label>
-  <label>Image URL<input name="image_url" type="url" maxlength="1000"></label>
-  </div>
-  <label>Description<textarea name="description" maxlength="2000"></textarea></label>
-  <h2>Product Variants</h2>
-  <div id="variants"></div>
-  <button type="button" class="secondary" id="addVariant">+ Add Another Variant</button>
-  <p><button type="submit" id="saveButton">Save Product</button></p>
-  <div id="message" role="status"></div>
-  </form></section>
-
-  <section class="panel">
-  <h2>Edit Product</h2>
-  <div id="editPanel" class="edit-panel">
-    <form id="editForm">
-      <input type="hidden" name="product_id">
-      <div class="grid">
-        <label>Product Name *<input name="product_name" required maxlength="150"></label>
-        <label>Category *<input name="category" required maxlength="100"></label>
-        <label>Brand<input name="brand" maxlength="100"></label>
-        <label>Image URL<input name="image_url" type="url" maxlength="1000"></label>
-      </div>
-      <label>Description<textarea name="description" maxlength="2000"></textarea></label>
-      <h3>Variants</h3>
-      <div id="editVariants"></div>
-      <button type="button" class="secondary" id="addEditVariant">+ Add Another Variant</button>
-      <p>
-        <button type="submit" id="editSaveButton">Save Changes</button>
-        <button type="button" class="secondary" onclick="closeEdit()">Close</button>
-      </p>
-      <div id="editMessage" role="status"></div>
-    </form>
-  </div>
-  <p id="editInstructions">Select Edit beside a product to change its details.</p>
-  </section>
-
-  <section class="panel">
-  <h2>Saved Products</h2>
-  <div class="table-wrap"><table>
-  <thead><tr>
-    <th>Product</th><th>Category</th><th>Brand</th>
-    <th>Variants</th><th>Status</th><th>Actions</th>
-  </tr></thead>
-  <tbody>${rows || '<tr><td colspan="6">No products added yet.</td></tr>'}</tbody>
-  </table></div>
-  </section>
-  </main></div>
-
-  <script>
-  const container=document.getElementById("variants");
-  const form=document.getElementById("productForm");
-  const message=document.getElementById("message");
-
-  function addVariant(){
-    const box=document.createElement("div");
-    box.className="variant";
-    box.innerHTML='<h3>Variant</h3><div class="grid">'+
-      '<label>Size *<input class="size" required maxlength="40"></label>'+
-      '<label>Colour *<input class="colour" required maxlength="50"></label>'+
-      '<label>Selling Price (LKR) *<input class="selling" type="number" min="1" required></label>'+
-      '<label>Cost Price (LKR)<input class="cost" type="number" min="0"></label>'+
-      '</div><button type="button" class="remove">Remove Variant</button>';
-
-    box.querySelector(".remove").onclick=()=>{
-      if(container.children.length>1)box.remove();
-    };
-    container.appendChild(box);
-  }
-
-  document.getElementById("addVariant").onclick=addVariant;
-  addVariant();
-
-  form.onsubmit=async e=>{
-    e.preventDefault();
-    const button=document.getElementById("saveButton");
-    button.disabled=true;
-    message.textContent="Saving...";
-
-    const variants=[...container.children].map(b=>({
-      size:b.querySelector(".size").value.trim(),
-      colour:b.querySelector(".colour").value.trim(),
-      selling_price_lkr:Number(b.querySelector(".selling").value),
-      cost_price_lkr:b.querySelector(".cost").value===""?null:Number(b.querySelector(".cost").value)
-    }));
-
-    const data={
-      product_name:form.elements.product_name.value.trim(),
-      category:form.elements.category.value,
-      brand:form.elements.brand.value.trim(),
-      image_url:form.elements.image_url.value.trim(),
-      description:form.elements.description.value.trim(),
-      variants
-    };
-
-    try{
-      const r=await fetch("/api/admin/products",{
-        method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body:JSON.stringify(data)
-      });
-      const result=await r.json();
-      if(!r.ok)throw new Error(result.error);
-      message.textContent="Product saved successfully.";
-      setTimeout(()=>location.reload(),1000);
-    }catch(err){
-      message.textContent=err.message||"Unable to save product.";
-    }finally{
-      button.disabled=false;
+    if (!price || (cost !== null && cost === null)) {
+      return json({ error: "Check the variant prices." }, 400);
     }
-  };
 
-  const editPanel=document.getElementById("editPanel");
-  const editForm=document.getElementById("editForm");
-  const editVariants=document.getElementById("editVariants");
+    const sku = String(variant.sku || `IK-${productId}-${crypto.randomUUID().slice(0, 8)}`).trim();
 
-  function addEditVariant(v={}){
-    const box=document.createElement("div");
-    box.className="variant";
-    box.dataset.variantId=v.variant_id||"";
-
-    box.innerHTML=
-      '<h3>Variant <span class="variantSku"></span></h3>'+
-      '<div class="grid">'+
-      '<label>Size *<input class="size" required maxlength="40"></label>'+
-      '<label>Colour *<input class="colour" required maxlength="50"></label>'+
-      '<label>Selling Price (LKR) *<input class="selling" type="number" min="1" required></label>'+
-      '<label>Cost Price (LKR)<input class="cost" type="number" min="0"></label>'+
-      '</div>'+
-      '<label><input class="active" type="checkbox" style="width:auto"> Active variant</label>'+
-      '<button type="button" class="remove">Deactivate variant</button>';
-
-    box.querySelector(".size").value=v.size||"";
-    box.querySelector(".colour").value=v.colour||"";
-    box.querySelector(".selling").value=v.selling_price_lkr||"";
-    box.querySelector(".cost").value=v.cost_price_lkr??"";
-    box.querySelector(".active").checked=v.is_active===undefined?true:!!v.is_active;
-    box.querySelector(".variantSku").textContent=v.sku||"New variant";
-
-    box.querySelector(".remove").onclick=()=>{
-      if(!confirm("Deactivate this variant? Its inventory and order history will be retained."))return;
-      box.querySelector(".active").checked=false;
-    };
-
-    editVariants.appendChild(box);
+    variantStatements.push(env.DB.prepare(`
+      INSERT INTO product_variants
+      (product_id, sku, size, colour, selling_price_lkr, cost_price_lkr)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).bind(
+      productId,
+      sku,
+      variant.size || "",
+      variant.colour || "",
+      price,
+      cost
+    ));
   }
 
-  document.getElementById("addEditVariant").onclick=()=>addEditVariant();
-
-  async function editProduct(id){
-    editPanel.style.display="block";
-    document.getElementById("editInstructions").style.display="none";
-    document.getElementById("editMessage").textContent="Loading product...";
-    editVariants.innerHTML="";
-
-    try{
-      const r=await fetch("/api/admin/products/details?id="+id);
-      const data=await r.json();
-      if(!r.ok)throw new Error(data.error||"Unable to load product.");
-
-      editForm.elements.product_id.value=data.product.product_id;
-      editForm.elements.product_name.value=data.product.product_name;
-      editForm.elements.category.value=data.product.category;
-      editForm.elements.brand.value=data.product.brand||"";
-      editForm.elements.image_url.value=data.product.image_url||"";
-      editForm.elements.description.value=data.product.description||"";
-
-      data.variants.forEach(v=>addEditVariant(v));
-      document.getElementById("editMessage").textContent="";
-      editPanel.scrollIntoView({behavior:"smooth"});
-    }catch(err){
-      document.getElementById("editMessage").textContent=err.message;
-    }
-  }
-
-  function closeEdit(){
-    editPanel.style.display="none";
-    document.getElementById("editInstructions").style.display="block";
-  }
-
-  editForm.onsubmit=async e=>{
-    e.preventDefault();
-    const button=document.getElementById("editSaveButton");
-    const msg=document.getElementById("editMessage");
-    button.disabled=true;
-    msg.textContent="Saving changes...";
-
-    const variants=[...editVariants.children].map(b=>({
-      variant_id:b.dataset.variantId?Number(b.dataset.variantId):null,
-      size:b.querySelector(".size").value.trim(),
-      colour:b.querySelector(".colour").value.trim(),
-      selling_price_lkr:Number(b.querySelector(".selling").value),
-      cost_price_lkr:b.querySelector(".cost").value===""?null:Number(b.querySelector(".cost").value),
-      is_active:b.querySelector(".active").checked
-    }));
-
-    const data={
-      product_id:Number(editForm.elements.product_id.value),
-      product_name:editForm.elements.product_name.value.trim(),
-      category:editForm.elements.category.value.trim(),
-      brand:editForm.elements.brand.value.trim(),
-      image_url:editForm.elements.image_url.value.trim(),
-      description:editForm.elements.description.value.trim(),
-      variants
-    };
-
-    try{
-      const r=await fetch("/api/admin/products/update",{
-        method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body:JSON.stringify(data)
-      });
-      const result=await r.json();
-      if(!r.ok)throw new Error(result.error||"Unable to update product.");
-      msg.textContent="Product updated successfully.";
-      setTimeout(()=>location.reload(),1000);
-    }catch(err){
-      msg.textContent=err.message;
-    }finally{
-      button.disabled=false;
-    }
-  };
-
-  async function changeProductStatus(id,status){
-    const action=status?"reactivate":"deactivate";
-    if(!confirm("Are you sure you want to "+action+" this product?"))return;
-
-    try{
-      const r=await fetch("/api/admin/products/status",{
-        method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({product_id:id,is_active:status})
-      });
-      const result=await r.json();
-      if(!r.ok)throw new Error(result.error||"Unable to update product status.");
-      location.reload();
-    }catch(err){
-      alert(err.message);
-
-    }
-  }
-  </script></body></html>`;
+  await env.DB.batch(variantStatements);
+  return json({ success: true, product_id: productId });
 }
 
-// -------------------- INVENTORY ADMIN PAGE --------------------
-
-function inventoryPage(variants, history) {
-  const options = variants.map(v => `
-    <option value="${v.variant_id}">${escapeHtml(v.product_name)} — ${escapeHtml(v.size || "-")} / ${escapeHtml(v.colour || "-")} (${escapeHtml(v.sku)})</option>`).join("");
-
-  const rows = variants.map(v => `
-    <tr><td>${escapeHtml(v.product_name)}</td><td>${escapeHtml(v.sku)}</td>
-    <td>${escapeHtml(v.size || "-")}</td><td>${escapeHtml(v.colour || "-")}</td>
-    <td>${v.good_stock}</td><td>${v.damaged_stock}</td><td>${money(v.selling_price_lkr)}</td></tr>`).join("");
-
-  const historyRows = history.map(h => `
-    <tr><td>${escapeHtml(h.product_name)}</td><td>${escapeHtml(h.sku)}</td>
-    <td>${escapeHtml(h.movement_type.replaceAll("_", " "))}</td>
-    <td>${h.good_change > 0 ? "+" : ""}${h.good_change}</td>
-    <td>${h.damaged_change > 0 ? "+" : ""}${h.damaged_change}</td>
-    <td>${escapeHtml(h.reference_note || "-")}</td><td>${escapeHtml(h.created_at)}</td></tr>`).join("");
-
-  return `<!DOCTYPE html><html><head><meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Inventory | Fashion Store</title><style>
-  ${sharedStyles}
-  .summary{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
-  .summary-card{background:white;border:1px solid var(--border);padding:18px;border-radius:9px}
-  .summary-value{font-size:25px;font-weight:bold;margin-top:12px}
-  @media(max-width:700px){.summary{grid-template-columns:1fr}}
-  </style></head><body><div class="layout">
-  ${sidebar("inventory")}<main class="main"><h1>Inventory Management</h1>
-  <p class="subtitle">Track available stock and damaged items.</p>
-  <section class="summary">
-  <div class="summary-card">TOTAL GOOD STOCK<div class="summary-value">${variants.reduce((s,v)=>s+v.good_stock,0)}</div></div>
-  <div class="summary-card">TOTAL DAMAGED STOCK<div class="summary-value">${variants.reduce((s,v)=>s+v.damaged_stock,0)}</div></div>
-  <div class="summary-card">PRODUCT VARIANTS<div class="summary-value">${variants.length}</div></div>
-  </section>
-  <section class="panel"><h2>Record a Stock Movement</h2>
-  <form id="movementForm"><label>Product variant *<select name="variant_id" required>
-  <option value="">Select a product variant</option>${options}</select></label>
-  <div class="grid"><label>Movement type *<select name="movement_type" required>
-  <option value="">Select movement</option><option value="opening_stock">Initial stock entry</option>
-  <option value="stock_received">New stock received</option><option value="mark_damaged">Move good stock to damaged</option>
-  <option value="damaged_writeoff">Remove damaged stock</option><option value="sale">Record a sale</option>
-  </select></label><label>Quantity *<input name="quantity" type="number" min="1" required></label></div>
-  <label>Note<input name="reference_note" maxlength="250"></label>
-  <button id="movementButton">Save Stock Movement</button><p id="movementMessage"></p>
-  </form></section>
-  <section class="panel"><h2>Current Stock</h2><div class="table-wrap"><table>
-  <thead><tr><th>Product</th><th>SKU</th><th>Size</th><th>Colour</th><th>Good</th><th>Damaged</th><th>Price</th></tr></thead>
-  <tbody>${rows || '<tr><td colspan="7">No product variants yet. Add products first.</td></tr>'}</tbody></table></div></section>
-  <section class="panel"><h2>Stock Movement History</h2><div class="table-wrap"><table>
-  <thead><tr><th>Product</th><th>SKU</th><th>Movement</th><th>Good change</th><th>Damaged change</th><th>Note</th><th>Date</th></tr></thead>
-  <tbody>${historyRows || '<tr><td colspan="7">No stock movements recorded yet.</td></tr>'}</tbody></table></div></section>
-  </main></div>
-  <script>
-  const form=document.getElementById("movementForm");
-  form.onsubmit=async e=>{
-    e.preventDefault();const b=document.getElementById("movementButton");
-    const msg=document.getElementById("movementMessage");b.disabled=true;msg.textContent="Saving...";
-    try{
-      const r=await fetch("/api/admin/inventory/movements",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({variant_id:Number(form.elements.variant_id.value),movement_type:form.elements.movement_type.value,
-      quantity:Number(form.elements.quantity.value),reference_note:form.elements.reference_note.value.trim()})});
-      const result=await r.json();if(!r.ok)throw new Error(result.error);
-      msg.textContent="Stock updated successfully.";setTimeout(()=>location.reload(),900);
-    }catch(err){msg.textContent=err.message||"Unable to update stock.";}
-    finally{b.disabled=false;}
-  };
-  </script></body></html>`;
-}
-
-// -------------------- ADMIN ORDERS PAGE --------------------
-
-function ordersPage(orders, items) {
-  const itemsByOrder = new Map();
-
-  for (const item of items) {
-    if (!itemsByOrder.has(item.order_id)) itemsByOrder.set(item.order_id, []);
-    itemsByOrder.get(item.order_id).push(item);
+async function updateProduct(request, env) {
+  const body = await readJSON(request);
+  if (!body || !safeNumber(body.product_id, 1) || !body.product_name || !body.category) {
+    return json({ error: "Invalid product details." }, 400);
   }
 
-  const rows = orders.map(o => {
-    const orderItems = itemsByOrder.get(o.order_id) || [];
-    const itemRows = orderItems.map(item => `
-      <tr>
-        <td>${escapeHtml(item.product_name)}</td>
-        <td>${escapeHtml(item.sku)}</td>
-        <td>${escapeHtml(item.size || "-")}</td>
-        <td>${escapeHtml(item.colour || "-")}</td>
-        <td>${item.quantity}</td>
-        <td>${money(item.unit_price_lkr)}</td>
-        <td>${money(item.line_total_lkr)}</td>
-      </tr>`).join("");
+  await env.DB.prepare(`
+    UPDATE products
+    SET product_name = ?, description = ?, category = ?, brand = ?, image_url = ?
+    WHERE product_id = ?
+  `).bind(
+    body.product_name,
+    body.description || "",
+    body.category,
+    body.brand || "",
+    body.image_url || "",
+    body.product_id
+  ).run();
 
-    return `
-      <tr>
-        <td>#${o.order_id}</td>
-        <td>${escapeHtml(o.customer_name)}</td>
-        <td>${escapeHtml(o.phone)}</td>
-        <td>${escapeHtml(o.payment_method === "bank_transfer" ? "Bank transfer" : "Cash on delivery")}</td>
-        <td>${escapeHtml(o.payment_status)}</td>
-        <td>${escapeHtml(o.order_status)}</td>
-        <td>${money(o.total_lkr)}</td>
-        <td>${escapeHtml(o.created_at)}</td>
-        <td><button type="button" class="secondary" onclick="toggleDetails(${o.order_id})">View details</button></td>
-      </tr>
-      <tr id="details-${o.order_id}" style="display:none">
-        <td colspan="9">
-          <div class="order-details">
-            <h3>Order #${o.order_id} details</h3>
-            <p><strong>Customer:</strong> ${escapeHtml(o.customer_name)}</p>
-            <p><strong>Phone:</strong> ${escapeHtml(o.phone)}</p>
-            <p><strong>Delivery address:</strong> ${escapeHtml(o.delivery_address)}</p>
-            <p><strong>Subtotal:</strong> ${money(o.subtotal_lkr)}</p>
-            <p><strong>Delivery fee:</strong> ${money(o.delivery_fee_lkr)}</p>
-            <p><strong>Total:</strong> ${money(o.total_lkr)}</p>
-            <h4>Purchased items</h4>
-            <div class="table-wrap"><table>
-              <thead><tr><th>Product</th><th>SKU</th><th>Size</th><th>Colour</th><th>Quantity</th><th>Unit price</th><th>Line total</th></tr></thead>
-              <tbody>${itemRows || '<tr><td colspan="7">No order items found.</td></tr>'}</tbody>
-            </table></div>
-            <h4>Update order</h4>
-            <div class="grid">
-              <label>Order status<select id="order-status-${o.order_id}">
-                ${["pending","confirmed","processing","shipped","delivered","cancelled"].map(status =>
-                  `<option value="${status}" ${o.order_status === status ? "selected" : ""}>${status.charAt(0).toUpperCase() + status.slice(1)}</option>`
-                ).join("")}
-              </select></label>
-              <label>Payment status<select id="payment-status-${o.order_id}">
-                ${["pending","paid","failed","refunded"].map(status =>
-                  `<option value="${status}" ${o.payment_status === status ? "selected" : ""}>${status.charAt(0).toUpperCase() + status.slice(1)}</option>`
-                ).join("")}
-              </select></label>
-            </div>
-            <button type="button" onclick="updateOrder(${o.order_id})">Save changes</button>
-            <p id="order-message-${o.order_id}" role="status"></p>
-          </div>
-        </td>
-      </tr>`;
-  }).join("");
+  return json({ success: true });
+}
 
-  return `<!DOCTYPE html><html><head><meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Orders | Fashion Store</title><style>
-  ${sharedStyles}
-  .order-details{padding:20px;background:#faf9f6;border-radius:8px}
-  .order-details h3{margin-top:0}
-  .order-details h4{margin-top:25px}
-  .order-details p{font-size:14px;line-height:1.5}
-  .order-details button{margin-top:8px}
-  </style></head><body><div class="layout">
-  ${sidebar("orders")}<main class="main">
-  <h1>Customer Orders</h1>
-  <p class="subtitle">View customer details, purchased items and manage order progress.</p>
-  <section class="panel"><div class="table-wrap"><table>
-  <thead><tr><th>Order</th><th>Customer</th><th>Phone</th><th>Payment method</th>
-  <th>Payment status</th><th>Order status</th><th>Total</th><th>Date</th><th>Details</th></tr></thead>
-  <tbody>${rows || '<tr><td colspan="9">No orders received yet.</td></tr>'}</tbody>
-  </table></div></section></main></div>
-  <script>
-  function toggleDetails(id){
-    const row=document.getElementById("details-"+id);
-    row.style.display=row.style.display==="none"?"table-row":"none";
+async function setProductStatus(request, env) {
+  const body = await readJSON(request);
+  if (!body || !safeNumber(body.product_id, 1)) {
+    return json({ error: "Invalid product." }, 400);
   }
 
-  async function updateOrder(id){
-    const button=event.target;
-    const message=document.getElementById("order-message-"+id);
-    const orderStatus=document.getElementById("order-status-"+id).value;
-    const paymentStatus=document.getElementById("payment-status-"+id).value;
+  const active = body.is_active ? 1 : 0;
 
-    if(orderStatus==="cancelled" && !confirm("Cancel this order and restore its sold stock?"))return;
+  await env.DB.prepare(
+    "UPDATE products SET is_active = ? WHERE product_id = ?"
+  ).bind(active, body.product_id).run();
 
-    button.disabled=true;
-    message.textContent="Updating order...";
-
-    try{
-      const response=await fetch("/api/admin/orders/update",{
-        method:"POST",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({order_id:id,order_status:orderStatus,payment_status:paymentStatus})
-      });
-      const result=await response.json();
-      if(!response.ok)throw new Error(result.error||"Unable to update order.");
-      message.textContent=result.message||"Order updated successfully.";
-      setTimeout(()=>location.reload(),1000);
-    }catch(error){
-      message.textContent=error.message||"Unable to update order.";
-    }finally{
-      button.disabled=false;
-    }
-  }
-  </script></body></html>`;
+  return json({ success: true });
 }
 
-// -------------------- CUSTOMER STOREFRONT --------------------
-
-
-const shopPage = `<!DOCTYPE html>
-<html lang="en"><head><meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FASHION STORE | Online Shopping</title>
-<style>
-:root{--ivory:#faf9f6;--beige:#e9dfd1;--black:#24221f;--muted:#858078;--border:#e9e5df}
-*{box-sizing:border-box}
-body{margin:0;background:var(--ivory);color:var(--black);font-family:Arial,sans-serif}
-header{background:white;border-bottom:1px solid var(--border);padding:20px 5%;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:5}
-.logo{font-size:21px;letter-spacing:3px;font-weight:bold}
-header a{color:var(--black);text-decoration:none}
-.hero{padding:65px 7%;background:var(--beige)}
-.hero h1{font-size:clamp(32px,5vw,54px);margin:0 0 12px}
-.hero p{color:#665f55;line-height:1.6}
-main{padding:35px 5%}
-.products{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px}
-.product{background:white;border:1px solid var(--border);border-radius:10px;overflow:hidden}
-.product img{width:100%;height:290px;object-fit:cover;background:#eee}
-.no-image{height:290px;display:grid;place-items:center;background:#eee;color:#777}
-.product-info{padding:17px}
-.product-info h3{margin:0 0 8px}
-.price{font-weight:bold;margin:12px 0}
-.product select,.product input{width:100%;padding:10px;margin:6px 0 12px;border:1px solid #d6c5ae;border-radius:5px}
-button{background:var(--black);color:white;border:0;border-radius:5px;padding:12px 16px;cursor:pointer}
-button:disabled{opacity:.5}
-.cart{background:white;border:1px solid var(--border);border-radius:10px;padding:22px;margin-top:35px}
-.cart-row{display:flex;justify-content:space-between;gap:15px;padding:12px 0;border-bottom:1px solid var(--border)}
-.cart-row button{padding:5px 10px;background:#8b3434}
-.checkout{margin-top:25px;padding-top:20px;border-top:1px solid var(--border)}
-.checkout label{display:block;font-size:13px;margin:12px 0}
-.checkout input,.checkout textarea{width:100%;padding:11px;border:1px solid #d6c5ae;border-radius:5px;margin-top:6px}
-.checkout textarea{min-height:80px}
-.payment-option{display:flex;gap:10px;align-items:center}
-.payment-option input{width:auto}
-.bank-details{display:none;background:#faf9f6;border:1px solid #d6c5ae;border-radius:8px;padding:18px;margin:15px 0;line-height:1.7}
-.bank-details h3{margin-top:0}
-.bank-row{padding:7px 0;border-bottom:1px solid var(--border)}
-.bank-row:last-of-type{border-bottom:0}
-.bank-row strong{display:inline-block;min-width:145px}
-.bank-note{font-size:13px;color:#665f55;margin-top:12px}
-#message{margin-top:15px;line-height:1.5}
-footer{padding:30px;text-align:center;color:var(--muted)}
-@media(max-width:850px){.products{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:560px){.products{grid-template-columns:1fr}.product img,.no-image{height:250px}.bank-row strong{display:block}}
-</style></head><body>
-<header><a href="/shop" class="logo">FASHION STORE</a><a href="#cart">MY CART 🛍</a></header>
-<section class="hero"><h1>Find your style.</h1>
-<p>Discover your next favourite pieces in our clothing collection.</p></section>
-<main><h2>Our Collection</h2><p id="loading">Loading products...</p>
-<div class="products" id="products"></div>
-
-<label class="payment-option"><input type="radio" name="payment_method" value="cod" checked> Cash on Delivery</label>
-<label class="payment-option"><input type="radio" name="payment_method" value="bank_transfer"> Bank Transfer</label>
-
-<div id="bankDetails" class="bank-details">
-<h3>Bank Transfer Details</h3>
-<p>Please transfer the order amount to the following bank account:</p>
-<div class="bank-row"><strong>Bank:</strong> Bank of Ceylon</div>
-<div class="bank-row"><strong>Account holder:</strong> A M F ILMAA</div>
-<div class="bank-row"><strong>Account number:</strong> 0081245262</div>
-<div class="bank-row"><strong>Branch:</strong> Galle</div>
-<p class="bank-note">
-Please use your order number as the bank transfer reference.
-Your order will remain pending until the store verifies your payment.
-</p>
-</div>
-
-<button id="placeOrder" type="submit">Place Order</button>
-<div id="message" role="status"></div>
-</form></div></section></main>
-<footer>FASHION STORE · Thank you for shopping with us.</footer>
-<script>
-let products=[];
-let cart=JSON.parse(localStorage.getItem("fashion_cart")||"{}");
-const productArea=document.getElementById("products");
-const cartArea=document.getElementById("cartItems");
-const totalArea=document.getElementById("cartTotal");
-const message=document.getElementById("message");
-const bankDetails=document.getElementById("bankDetails");
-const checkoutForm=document.getElementById("checkoutForm");
-
-function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
-function money(v){return "LKR "+Number(v||0).toLocaleString("en-LK");}
-function saveCart(){localStorage.setItem("fashion_cart",JSON.stringify(cart));}
-
-function showOrderConfirmation(order){
-  const items=Array.isArray(order.items)?order.items:[];
-  const itemRows=items.map(item=>
-    '<tr><td><strong>'+esc(item.product_name)+'</strong><br><small>'+esc(item.size||"-")+' / '+esc(item.colour||"-")+'</small></td>'+
-    '<td>'+Number(item.quantity)+'</td><td>'+money(item.unit_price_lkr)+'</td><td>'+money(item.line_total_lkr)+'</td></tr>'
-  ).join("");
-  const bank=order.payment_method==="bank_transfer";
-  const paymentInstructions=bank
-    ? '<section class="info"><h2>Bank transfer instructions</h2><p>Please transfer <strong>'+money(order.total_lkr)+'</strong> to:</p>'+
-      '<p><strong>Bank:</strong> Bank of Ceylon<br><strong>Account holder:</strong> A M F ILMAA<br>'+
-      '<strong>Account number:</strong> 0081245262<br><strong>Branch:</strong> Galle</p>'+
-      '<p>Use order #'+esc(order.order_id)+' as your transfer reference. Your order will remain pending until the store verifies the payment.</p></section>'
-    : '<section class="info"><h2>Cash on delivery</h2><p>Please pay <strong>'+money(order.total_lkr)+'</strong> when your order is delivered.</p></section>';
-
-  document.title="Order #"+order.order_id+" | FASHION STORE";
-  document.body.innerHTML=[
-    '<style>',
-    '*{box-sizing:border-box}body{margin:0;background:#faf9f6;color:#24221f;font-family:Arial,sans-serif}',
-    '.confirm-wrap{max-width:850px;margin:45px auto;padding:0 18px}.brand{text-align:center;letter-spacing:3px;font-weight:bold;font-size:22px}',
-    '.success{text-align:center;background:#e9dfd1;padding:30px 20px;border-radius:12px;margin:25px 0}',
-    '.success h1{margin:0 0 10px}.panel{background:white;border:1px solid #e9e5df;border-radius:10px;padding:22px;margin:18px 0}',
-    '.details{display:grid;grid-template-columns:1fr 1fr;gap:18px}.details p{line-height:1.6;margin:6px 0}',
-    'table{width:100%;border-collapse:collapse;margin-top:15px}th,td{text-align:left;padding:12px 8px;border-bottom:1px solid #e9e5df;font-size:14px}',
-    '.totals{max-width:360px;margin:18px 0 0 auto}.total-row{display:flex;justify-content:space-between;padding:7px 0}.grand{font-size:19px;font-weight:bold;border-top:1px solid #d6c5ae;margin-top:8px;padding-top:13px}',
-    '.info{background:#faf9f6;border:1px solid #d6c5ae;border-radius:8px;padding:18px;margin-top:18px;line-height:1.7}',
-    '.actions{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin:25px 0}button{border:0;border-radius:6px;padding:13px 20px;background:#24221f;color:white;cursor:pointer;font-size:14px}.secondary{background:#e9dfd1;color:#24221f}',
-    '@media(max-width:600px){.details{grid-template-columns:1fr}th,td{font-size:12px;padding:9px 5px}}',
-    '@media print{body{background:white}.confirm-wrap{margin:0 auto}.actions{display:none}.panel{break-inside:avoid}}',
-    '</style>',
-    '<main class="confirm-wrap">',
-    '<div class="brand">FASHION STORE</div>',
-    '<section class="success"><h1>Thank you for your order!</h1><p>Your order has been placed successfully.</p><strong>Order number: #'+esc(order.order_id)+'</strong></section>',
-    '<section class="panel"><h2>Order details</h2><div class="details">',
-    '<div><strong>Customer</strong><p>'+esc(order.customer_name)+'</p><strong>Phone</strong><p>'+esc(order.phone)+'</p></div>',
-    '<div><strong>Delivery address</strong><p>'+esc(order.delivery_address)+'</p><strong>Order status</strong><p>'+esc(order.order_status||"pending")+'</p></div>',
-    '</div></section>',
-    '<section class="panel"><h2>Items ordered</h2><div style="overflow-x:auto"><table><thead><tr><th>Product</th><th>Qty</th><th>Unit price</th><th>Line total</th></tr></thead><tbody>',
-    itemRows,
-    '</tbody></table></div>',
-    '<div class="totals"><div class="total-row"><span>Subtotal</span><strong>'+money(order.subtotal_lkr)+'</strong></div>',
-    '<div class="total-row"><span>Delivery fee</span><strong>'+money(order.delivery_fee_lkr)+'</strong></div>',
-    '<div class="total-row grand"><span>Total</span><strong>'+money(order.total_lkr)+'</strong></div></div></section>',
-    '<section class="panel"><h2>Payment information</h2><p><strong>Method:</strong> '+(bank?"Bank transfer":"Cash on delivery")+'</p>',
-    '<p><strong>Payment status:</strong> '+esc(order.payment_status||"pending")+'</p>',
-    paymentInstructions,
-    '</section>',
-    '<div class="actions"><button type="button" onclick="window.print()">Print Order</button><button type="button" class="secondary" onclick="window.location.href=\'/shop\'">Continue Shopping</button></div>',
-    '<p style="text-align:center;color:#858078">FASHION STORE · Thank you for shopping with us.</p>',
-    '</main>'
-  ].join("");
-}
-
-function updatePaymentDetails(){
-  const selected=checkoutForm.elements.payment_method.value;
-  bankDetails.style.display=selected==="bank_transfer"?"block":"none";
-}
-
-checkoutForm.querySelectorAll('input[name="payment_method"]').forEach(input=>{
-  input.addEventListener("change",updatePaymentDetails);
-});
-
-function drawProducts(){
-  document.getElementById("loading").style.display="none";
-  if(!products.length){productArea.innerHTML="<p>Our collection is being prepared. Please check again soon.</p>";return;}
-  productArea.innerHTML=products.map(p=>{
-    const available=p.variants.filter(v=>v.good_stock>0);
-    const image=p.image_url?
-      '<img src="'+esc(p.image_url)+'" alt="'+esc(p.product_name)+'" loading="lazy">':
-      '<div class="no-image">FASHION STORE</div>';
-    const options=available.map(v=>'<option value="'+v.variant_id+'">'+esc(v.size)+' / '+esc(v.colour)+' — '+money(v.selling_price_lkr)+' ('+v.good_stock+' available)</option>').join("");
-    return '<article class="product">'+image+'<div class="product-info"><h3>'+esc(p.product_name)+'</h3>'+
-      '<p>'+esc(p.description||"")+'</p><p>'+esc(p.category)+'</p>'+
-      (available.length?
-      '<select id="variant-'+p.product_id+'">'+options+'</select><button type="button" onclick="addToCart('+p.product_id+')">Add to Cart</button>':
-      '<p>Currently out of stock</p>')+'</div></article>';
-  }).join("");
-}
-
-function addToCart(productId){
-  const select=document.getElementById("variant-"+productId);
-  if(!select)return;
-  const id=select.value;
-  const product=products.find(p=>p.product_id===productId);
-  const variant=product.variants.find(v=>v.variant_id===Number(id));
-  if(!variant)return;
-  const existing=cart[id]?cart[id].quantity:0;
-  if(existing>=variant.good_stock){alert("You cannot add more than the available stock.");return;}
-  cart[id]={variant_id:variant.variant_id,quantity:existing+1};
-  saveCart();drawCart();
-}
-
-function drawCart(){
-  const entries=Object.values(cart);
-  if(!entries.length){cartArea.textContent="Your cart is empty.";totalArea.textContent="Total: LKR 0";return;}
-  let total=0;
-  cartArea.innerHTML=entries.map(item=>{
-    let v=null,p=null;
-    for(const product of products){
-      const found=product.variants.find(x=>x.variant_id===item.variant_id);
-      if(found){v=found;p=product;break;}
-    }
-    if(!v)return "";
-    const line=v.selling_price_lkr*item.quantity;total+=line;
-    return '<div class="cart-row"><div><strong>'+esc(p.product_name)+'</strong><br>'+
-      esc(v.size)+' / '+esc(v.colour)+' · '+money(v.selling_price_lkr)+' × '+item.quantity+
-      '</div><div><strong>'+money(line)+'</strong><br><button type="button" onclick="removeItem('+v.variant_id+')">Remove</button></div></div>';
-  }).join("");
-  totalArea.textContent="Total: "+money(total);
-}
-
-function removeItem(id){delete cart[id];saveCart();drawCart();}
-
-async function loadProducts(){
-  try{
-    const r=await fetch("/api/shop/products");
-    if(!r.ok)throw new Error("Could not load products.");
-    products=await r.json();drawProducts();drawCart();
-  }catch(e){document.getElementById("loading").textContent=e.message;}
-}
-
-checkoutForm.onsubmit=async e=>{
-  e.preventDefault();
-  if(!Object.keys(cart).length){message.textContent="Your cart is empty.";return;}
-  const button=document.getElementById("placeOrder");
-  button.disabled=true;message.textContent="Placing your order...";
-  const form=e.target;
-  const paymentMethod=form.elements.payment_method.value;
-  const data={
-    customer_name:form.elements.customer_name.value.trim(),
-    phone:form.elements.phone.value.trim(),
-    delivery_address:form.elements.delivery_address.value.trim(),
-    payment_method:paymentMethod,
-    items:Object.values(cart)
-  };
-  try{
-    const r=await fetch("/api/shop/checkout",{
-      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)
-    });
-    const result=await r.json();
-    if(!r.ok)throw new Error(result.error||"Unable to place your order.");
-
-    cart={};saveCart();
-    showOrderConfirmation(result);
-  }catch(err){
-    message.textContent=err.message;
-  }finally{
-    button.disabled=false;
-  }
-};
-
-updatePaymentDetails();
-loadProducts();
-</script></body></html>`;
-
-
-// -------------------- VALIDATION --------------------
-
-function validateProduct(data) {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return "Invalid product information.";
-  if (typeof data.product_name !== "string" || !data.product_name.trim() || data.product_name.length > 150) return "Enter a valid product name.";
-  if (typeof data.category !== "string" || !data.category.trim() || data.category.length > 100) return "Select a valid category.";
-  if (typeof data.brand !== "string" || data.brand.length > 100) return "Brand must be 100 characters or fewer.";
-  if (typeof data.description !== "string" || data.description.length > 2000) return "Description must be 2000 characters or fewer.";
-  if (typeof data.image_url !== "string" || data.image_url.length > 1000) return "Invalid image URL.";
-
-  if (data.image_url) {
-    try {
-      if (new URL(data.image_url).protocol !== "https:") return "Image URLs must use HTTPS.";
-    } catch {
-      return "Enter a valid image URL.";
-    }
+async function addVariant(request, env) {
+  const body = await readJSON(request);
+  if (!body || !safeNumber(body.product_id, 1) || !body.sku) {
+    return json({ error: "Product and SKU are required." }, 400);
   }
 
-  if (!Array.isArray(data.variants) || data.variants.length < 1 || data.variants.length > 50) {
-    return "Add between 1 and 50 product variants.";
+  const price = safeNumber(body.selling_price_lkr, 1);
+  if (!price) return json({ error: "Invalid selling price." }, 400);
+
+  const cost = body.cost_price_lkr === "" || body.cost_price_lkr == null
+    ? null : safeNumber(body.cost_price_lkr);
+
+  if (body.cost_price_lkr !== "" && body.cost_price_lkr != null && cost === null) {
+    return json({ error: "Invalid cost price." }, 400);
   }
 
-  const combinations = new Set();
+  const result = await env.DB.prepare(`
+    INSERT INTO product_variants
+    (product_id, sku, size, colour, selling_price_lkr, cost_price_lkr)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).bind(
+    body.product_id,
+    body.sku,
+    body.size || "",
+    body.colour || "",
+    price,
+    cost
+  ).run();
 
-  for (const v of data.variants) {
-    if (!v || typeof v.size !== "string" || !v.size.trim() || v.size.length > 40) return "Every variant needs a valid size.";
-    if (typeof v.colour !== "string" || !v.colour.trim() || v.colour.length > 50) return "Every variant needs a valid colour.";
-    if (!Number.isSafeInteger(v.selling_price_lkr) || v.selling_price_lkr <= 0) return "Selling prices must be positive whole numbers.";
-    if (v.cost_price_lkr !== null && (!Number.isSafeInteger(v.cost_price_lkr) || v.cost_price_lkr < 0)) return "Cost prices must be zero or positive whole numbers.";
+  return json({ success: true, variant_id: result.meta.last_row_id });
+}
 
-    const key = v.size.trim().toLowerCase() + "|" + v.colour.trim().toLowerCase();
-    if (combinations.has(key)) return "Duplicate size and colour combination.";
-    combinations.add(key);
+async function setVariantStatus(request, env) {
+  const body = await readJSON(request);
+  if (!body || !safeNumber(body.variant_id, 1)) {
+    return json({ error: "Invalid variant." }, 400);
   }
 
-  return null;
+  await env.DB.prepare(
+    "UPDATE product_variants SET is_active = ? WHERE variant_id = ?"
+  ).bind(body.is_active ? 1 : 0, body.variant_id).run();
+
+  return json({ success: true });
 }
 
 function calculateMovement(type, quantity) {
-  switch (type) {
-    case "opening_stock":
-    case "stock_received": return { good: quantity, damaged: 0 };
-    case "mark_damaged": return { good: -quantity, damaged: quantity };
-    case "damaged_writeoff": return { good: 0, damaged: -quantity };
-    case "sale": return { good: -quantity, damaged: 0 };
-    default: return null;
+  if (type === "stock_received") {
+    return { good: quantity, damaged: 0 };
   }
+  if (type === "mark_damaged") {
+    return { good: -quantity, damaged: quantity };
+  }
+  if (type === "damaged_writeoff") {
+    return { good: 0, damaged: -quantity };
+  }
+  if (type === "opening_stock") {
+    return { good: quantity, damaged: 0 };
+  }
+  return null;
 }
 
-            COALESCE((
-              SELECT SUM(m.good_change)
-              FROM inventory_movements m
-              WHERE m.variant_id = v.variant_id
-            ), 0) AS good_stock
-          FROM products p
-          JOIN product_variants v ON v.product_id = p.product_id
-          WHERE p.is_active = 1 AND v.is_active = 1
-          ORDER BY p.product_id DESC, v.variant_id
-        `).all();
+async function addInventoryMovement(request, env) {
+  const body = await readJSON(request);
+  const quantity = safeNumber(body?.quantity, 1, 100000);
+  const variantId = safeNumber(body?.variant_id, 1);
+  const type = body?.movement_type;
 
-        const grouped = new Map();
+  const allowed = ["opening_stock", "stock_received", "mark_damaged", "damaged_writeoff"];
 
-        for (const row of result.results) {
-          if (!grouped.has(row.product_id)) {
-            grouped.set(row.product_id, {
-              product_id: row.product_id,
-              product_name: row.product_name,
-              description: row.description,
-              category: row.category,
-              image_url: row.image_url,
-              variants: []
-            });
+  if (!quantity || !variantId || !allowed.includes(type)) {
+    return json({ error: "Invalid stock movement." }, 400);
+  }
+
+  const changes = calculateMovement(type, quantity);
+  if (!changes) return json({ error: "Invalid movement." }, 400);
+
+  const current = await env.DB.prepare(`
+    SELECT
+      COALESCE(SUM(good_change), 0) AS good_stock,
+      COALESCE(SUM(damaged_change), 0) AS damaged_stock
+    FROM inventory_movements
+    WHERE variant_id = ?
+  `).bind(variantId).first();
+
+  if (changes.good < 0 && current.good_stock < Math.abs(changes.good)) {
+    return json({ error: "Not enough good stock." }, 400);
+  }
+
+  if (changes.damaged < 0 && current.damaged_stock < Math.abs(changes.damaged)) {
+    return json({ error: "Not enough damaged stock." }, 400);
+  }
+
+  await env.DB.prepare(`
+    INSERT INTO inventory_movements
+    (variant_id, movement_type, good_change, damaged_change, reference_note)
+    VALUES (?, ?, ?, ?, ?)
+  `).bind(
+    variantId,
+    type,
+    changes.good,
+    changes.damaged,
+    body.reference_note || ""
+  ).run();
+
+  return json({ success: true });
+}
+
+async function getOrders(env) {
+  const result = await env.DB.prepare(`
+    SELECT * FROM orders ORDER BY order_id DESC
+  `).all();
+
+  return result.results || [];
+}
+
+async function updateOrder(request, env) {
+  const body = await readJSON(request);
+  if (!body || !safeNumber(body.order_id, 1)) {
+    return json({ error: "Invalid order." }, 400);
+  }
+
+  const statuses = ["pending", "processing", "completed", "cancelled"];
+  const paymentStatuses = ["pending", "paid", "failed"];
+
+  if (body.order_status && !statuses.includes(body.order_status)) {
+    return json({ error: "Invalid order status." }, 400);
+  }
+
+  if (body.payment_status && !paymentStatuses.includes(body.payment_status)) {
+    return json({ error: "Invalid payment status." }, 400);
+  }
+
+  const order = await env.DB.prepare(
+    "SELECT * FROM orders WHERE order_id = ?"
+  ).bind(body.order_id).first();
+
+  if (!order) return json({ error: "Order not found." }, 404);
+
+  if (body.order_status === "cancelled" && order.order_status !== "cancelled") {
+    const items = await env.DB.prepare(
+      "SELECT variant_id, quantity FROM order_items WHERE order_id = ?"
+    ).bind(body.order_id).all();
+
+    const statements = [];
+
+    for (const item of items.results || []) {
+      statements.push(env.DB.prepare(`
+        INSERT INTO inventory_movements
+        (variant_id, movement_type, good_change, damaged_change, reference_note)
+        VALUES (?, 'cancellation', ?, 0, ?)
+      `).bind(item.variant_id, item.quantity, `Order #${body.order_id} cancellation`));
+    }
+
+    if (statements.length) await env.DB.batch(statements);
+  }
+
+  await env.DB.prepare(`
+    UPDATE orders
+    SET order_status = COALESCE(?, order_status),
+        payment_status = COALESCE(?, payment_status)
+    WHERE order_id = ?
+  `).bind(
+    body.order_status || null,
+    body.payment_status || null,
+    body.order_id
+  ).run();
+
+  return json({ success: true });
+}
+
+async function createOrder(request, env) {
+  const body = await readJSON(request);
+
+  if (!body || !body.customer_name || !body.phone ||
+      !body.delivery_address || !Array.isArray(body.items)) {
+    return json({ error: "Complete all customer and order details." }, 400);
+  }
+
+  if (body.items.length === 0 || body.items.length > MAX_ORDER_ITEMS) {
+    return json({ error: "Your cart is empty or contains too many items." }, 400);
+  }
+
+  if (!["cash_on_delivery", "bank_transfer"].includes(body.payment_method)) {
+    return json({ error: "Select a valid payment method." }, 400);
+  }
+
+  const quantities = new Map();
+
+  for (const item of body.items) {
+    const id = safeNumber(item.variant_id, 1);
+    const quantity = safeNumber(item.quantity, 1, MAX_ORDER_QUANTITY);
+
+    if (!id || !quantity) return json({ error: "Invalid cart item." }, 400);
+    quantities.set(id, (quantities.get(id) || 0) + quantity);
+  }
+
+  if ([...quantities.values()].some(q => q > MAX_ORDER_QUANTITY)) {
+    return json({ error: "Maximum quantity per variant is 100." }, 400);
+  }
+
+  const items = [];
+  let subtotal = 0;
+
+  for (const [variantId, quantity] of quantities) {
+    const variant = await env.DB.prepare(`
+      SELECT
+        v.variant_id, v.sku, v.size, v.colour, v.selling_price_lkr,
+        p.product_name,
+        COALESCE((
+          SELECT SUM(m.good_change)
+          FROM inventory_movements m
+          WHERE m.variant_id = v.variant_id
+        ), 0) AS good_stock
+      FROM product_variants v
+      JOIN products p ON p.product_id = v.product_id
+      WHERE v.variant_id = ? AND v.is_active = 1 AND p.is_active = 1
+    `).bind(variantId).first();
+
+    if (!variant) return json({ error: "A product in your cart is unavailable." }, 400);
+    if (variant.good_stock < quantity) {
+      return json({ error: `Not enough stock for ${variant.product_name}.` }, 400);
+    }
+
+    const lineTotal = variant.selling_price_lkr * quantity;
+    subtotal += lineTotal;
+
+    items.push({
+      variant_id: variant.variant_id,
+      product_name: variant.product_name,
+      sku: variant.sku,
+      size: variant.size,
+      colour: variant.colour,
+      quantity,
+      unit_price_lkr: variant.selling_price_lkr,
+      line_total_lkr: lineTotal
+    });
+  }
+
+  const total = subtotal + DELIVERY_FEE_LKR;
+
+  const insertOrder = await env.DB.prepare(`
+    INSERT INTO orders
+    (customer_name, phone, delivery_address, payment_method,
+     payment_status, order_status, subtotal_lkr, delivery_fee_lkr, total_lkr)
+    VALUES (?, ?, ?, ?, 'pending', 'pending', ?, ?, ?)
+  `).bind(
+    String(body.customer_name).trim(),
+    String(body.phone).trim(),
+    String(body.delivery_address).trim(),
+    body.payment_method,
+    subtotal,
+    DELIVERY_FEE_LKR,
+    total
+  ).run();
+
+  const orderId = insertOrder.meta.last_row_id;
+  const statements = [];
+
+  for (const item of items) {
+    statements.push(env.DB.prepare(`
+      INSERT INTO order_items
+      (order_id, variant_id, product_name, sku, size, colour,
+       quantity, unit_price_lkr, line_total_lkr)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      orderId,
+      item.variant_id,
+      item.product_name,
+      item.sku,
+      item.size,
+      item.colour,
+      item.quantity,
+      item.unit_price_lkr,
+      item.line_total_lkr
+    ));
+
+    statements.push(env.DB.prepare(`
+      INSERT INTO inventory_movements
+      (variant_id, movement_type, good_change, damaged_change, reference_note)
+      VALUES (?, 'sale', ?, 0, ?)
+    `).bind(item.variant_id, -item.quantity, `Order #${orderId}`));
+  }
+
+  await env.DB.batch(statements);
+
+  return json({
+    success: true,
+    order_id: orderId,
+    subtotal_lkr: subtotal,
+    delivery_fee_lkr: DELIVERY_FEE_LKR,
+    total_lkr: total,
+    payment_method: body.payment_method
+  });
+}
+
+const styles = `
+:root{--ivory:#faf8f2;--beige:#e8dfd0;--black:#171717;--muted:#777}
+*{box-sizing:border-box}
+body{margin:0;background:var(--ivory);color:var(--black);font-family:Arial,sans-serif}
+header{background:var(--black);color:white;padding:22px 5%;display:flex;justify-content:space-between;align-items:center;gap:15px;flex-wrap:wrap}
+header h2{margin:0;letter-spacing:3px}
+nav{display:flex;gap:18px;flex-wrap:wrap}
+nav a{color:white;text-decoration:none}
+main{max-width:1200px;margin:30px auto;padding:0 20px}
+h1,h2{font-weight:500}
+button,.button{background:var(--black);color:white;border:0;padding:12px 18px;cursor:pointer;border-radius:3px}
+button:hover{opacity:.85}
+input,select,textarea{width:100%;padding:12px;margin:7px 0 15px;border:1px solid #ccc;background:white;border-radius:3px}
+label{font-size:14px}
+.card{background:white;padding:20px;border:1px solid #e8e2d8;border-radius:5px;margin-bottom:18px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:20px}
+.product img{width:100%;height:250px;object-fit:cover;background:var(--beige)}
+.product h3{margin-bottom:5px}
+.muted{color:var(--muted)}
+.price{font-weight:bold}
+table{width:100%;border-collapse:collapse;background:white}
+th,td{text-align:left;padding:12px;border-bottom:1px solid #eee}
+.small{font-size:13px}
+.stat{font-size:25px;font-weight:bold}
+footer{text-align:center;padding:30px;background:var(--beige);margin-top:50px}
+@media(max-width:600px){header{align-items:flex-start}table{font-size:12px}th,td{padding:7px}}
+`;
+
+function shopPage() {
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>IK Fashion | Galle</title><style>${styles}</style></head><body>
+<header><h2>IK FASHION</h2><nav><a href="/">Home</a><a href="#products">Shop</a><a href="#cart">Cart (<span id="cartCount">0</span>)</a></nav></header>
+<main>
+<section class="card"><h1>Style that speaks.</h1><p>Discover your everyday style.</p><p class="muted">Galle, Sri Lanka</p></section>
+<h2 id="products">Our Collection</h2><div class="grid" id="productGrid">Loading products...</div>
+<section id="cart" class="card"><h2>Your Shopping Bag</h2><div id="cartItems">Your cart is empty.</div><h3>Total: LKR <span id="cartTotal">0</span></h3>
+<h2>Checkout</h2>
+<form id="checkoutForm">
+<label>Full name</label><input name="customer_name" required maxlength="100">
+<label>Phone number</label><input name="phone" required maxlength="30">
+<label>Delivery address</label><textarea name="delivery_address" required maxlength="500"></textarea>
+<label><input type="radio" name="payment_method" value="cash_on_delivery" checked style="width:auto"> Cash on delivery</label><br>
+<label><input type="radio" name="payment_method" value="bank_transfer" style="width:auto"> Bank transfer</label>
+<div class="card"><h3>Bank Transfer Details</h3>
+<p>Bank: ${BANK_DETAILS.bank}</p><p>Account holder: ${BANK_DETAILS.holder}</p>
+<p>Account number: ${BANK_DETAILS.account}</p><p>Branch: ${BANK_DETAILS.branch}</p>
+<p class="small muted">Your bank transfer will be checked manually. Your order remains pending until payment is verified.</p></div>
+<button type="submit">Place Order</button></form><p id="checkoutMessage"></p>
+</section></main><footer>IK FASHION · Galle, Sri Lanka</footer>
+<script>
+let products=[],cart=JSON.parse(localStorage.getItem("ik_cart")||"{}");
+const money=n=>Number(n).toLocaleString("en-LK");
+function save(){localStorage.setItem("ik_cart",JSON.stringify(cart));renderCart()}
+async function loadProducts(){
+ const r=await fetch("/api/shop/products");const data=await r.json();products=data.products||[];
+ const grid=document.getElementById("productGrid");grid.innerHTML="";
+ products.forEach(p=>{
+  (p.variants||[]).forEach(v=>{
+   const card=document.createElement("div");card.className="card product";
+   const img=document.createElement("img");img.src=p.image_url||"";img.alt=p.product_name;
+   const title=document.createElement("h3");title.textContent=p.product_name;
+   const desc=document.createElement("p");desc.textContent=p.description||"";
+   const price=document.createElement("p");price.className="price";price.textContent="LKR "+money(v.selling_price_lkr);
+   const variant=document.createElement("p");variant.className="small";variant.textContent=[v.size,v.colour].filter(Boolean).join(" · ");
+   const stock=document.createElement("p");stock.className="small muted";stock.textContent=v.good_stock>0?"In stock":"Out of stock";
+   const btn=document.createElement("button");btn.textContent="Add to bag";btn.disabled=v.good_stock<=0;
+   btn.onclick=()=>{cart[v.variant_id]=(cart[v.variant_id]||0)+1;if(cart[v.variant_id]>v.good_stock)cart[v.variant_id]=v.good_stock;save()};
+   card.append(img,title,desc,price,variant,stock,btn);grid.append(card);
+  });
+ });
+ if(!grid.children.length)grid.textContent="New collection coming soon.";
+}
+function renderCart(){
+ const area=document.getElementById("cartItems");area.innerHTML="";
+ let total=0,count=0;
+ Object.entries(cart).forEach(([id,qty])=>{
+  const p=products.find(x=>(x.variants||[]).some(v=>String(v.variant_id)===id));
+  const v=p?.variants.find(x=>String(x.variant_id)===id);if(!v){delete cart[id];return}
+  const line=v.selling_price_lkr*qty;total+=line;count+=qty;
+  const row=document.createElement("p");
+  row.textContent=p.product_name+" ("+[v.size,v.colour].filter(Boolean).join(", ")+") × "+qty+" — LKR "+money(line)+" ";
+  const remove=document.createElement("button");remove.textContent="Remove";remove.onclick=()=>{delete cart[id];save()};
+  row.append(remove);area.append(row);
+ });
+ if(!count)area.textContent="Your cart is empty.";
+ document.getElementById("cartTotal").textContent=money(total);
+ document.getElementById("cartCount").textContent=count;
+ localStorage.setItem("ik_cart",JSON.stringify(cart));
+}
+document.getElementById("checkoutForm").onsubmit=async e=>{
+ e.preventDefault();
+ if(!Object.keys(cart).length){document.getElementById("checkoutMessage").textContent="Your cart is empty.";return}
+ const form=e.target,fd=new FormData(form);
+ const body={customer_name:fd.get("customer_name"),phone:fd.get("phone"),delivery_address:fd.get("delivery_address"),payment_method:fd.get("payment_method"),items:Object.entries(cart).map(([variant_id,quantity])=>({variant_id:Number(variant_id),quantity}))};
+ const msg=document.getElementById("checkoutMessage");msg.textContent="Placing your order...";
+ try{
+  const r=await fetch("/api/shop/orders",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const result=await r.json();if(!r.ok)throw new Error(result.error||"Order failed.");
+  msg.textContent="Thank you! Your order number is #"+result.order_id+". Total: LKR "+money(result.total_lkr)+".";
+  cart={};save();form.reset();
+ }catch(err){msg.textContent=err.message}
+};
+loadProducts().then(renderCart);
+</script></body></html>`;
+}
+
+function loginPage() {
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Admin Login</title><style>${styles}</style></head><body><main style="max-width:420px;margin:80px auto"><div class="card"><h1>IK FASHION</h1><h2>Admin Login</h2><form id="login"><label>Admin password</label><input type="password" name="password" required><button>Login</button></form><p id="message"></p></div></main><script>
+document.getElementById("login").onsubmit=async e=>{e.preventDefault();const password=new FormData(e.target).get("password");const r=await fetch("/api/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password})});const d=await r.json();if(r.ok)location.href="/admin";else document.getElementById("message").textContent=d.error||"Login failed."};
+</script></body></html>`;
+}
+
+function adminPage() {
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>IK Fashion Admin</title><style>${styles}
+.layout{display:grid;grid-template-columns:190px 1fr;gap:20px}.sidebar{background:var(--black);padding:20px;color:white}.sidebar button{display:block;width:100%;text-align:left;margin:8px 0;background:#333}.panel{min-width:0}@media(max-width:700px){.layout{grid-template-columns:1fr}}
+</style></head><body><header><h2>IK FASHION ADMIN</h2><button id="logout">Logout</button></header><main class="layout"><aside class="sidebar">
+<button data-page="dashboard">Dashboard</button><button data-page="products">Products</button><button data-page="inventory">Inventory</button><button data-page="orders">Orders</button>
+</aside><section class="panel" id="panel">Loading...</section></main>
+<script>
+const panel=document.getElementById("panel");
+let allProducts=[];
+async function api(url,options={}){const r=await fetch(url,{...options,headers:{"Content-Type":"application/json",...(options.headers||{})}});const d=await r.json();if(!r.ok)throw new Error(d.error||"Request failed");return d}
+function el(tag,text){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n}
+function field(label,name,value="",type="text"){const wrap=el("div");wrap.append(el("label",label));const input=el("input");input.name=name;input.value=value??"";input.type=type;wrap.append(input);return wrap}
+async function page(name){
+ panel.innerHTML="Loading...";
+ try{
+  if(name==="dashboard"){
+   const d=await api("/api/admin/dashboard");panel.innerHTML="<h1>Dashboard</h1>";
+   const grid=el("div");grid.className="grid";
+   [["Products",d.products],["Variants",d.variants],["Total orders",d.totalOrders],["Pending",d.pendingOrders],["Completed",d.completedOrders],["Cancelled",d.cancelledOrders],["Order value (LKR)",Number(d.orderValue).toLocaleString("en-LK")]].forEach(([label,value])=>{const c=el("div");c.className="card";c.append(el("p",label),el("div",String(value)));c.lastChild.className="stat";grid.append(c)});
+   panel.append(grid);
+  }
+  if(name==="products"){
+   allProducts=(await api("/api/admin/products")).products;
+   panel.innerHTML="<h1>Products</h1>";
+   const form=el("form");form.className="card";form.append(el("h2","Add product"));
+   ["Product name","Category","Brand","Image URL","Description"].forEach((label,i)=>form.append(field(label,["product_name","category","brand","image_url","description"][i])));
+   form.append(el("h3","First variant"));
+   ["SKU","Size","Colour","Selling price (LKR)","Cost price (LKR)"].forEach((label,i)=>form.append(field(label,["sku","size","colour","selling_price_lkr","cost_price_lkr"][i])));
+   const btn=el("button","Save product");btn.type="submit";form.append(btn);
+   form.onsubmit=async e=>{e.preventDefault();const f=new FormData(form);const body=Object.fromEntries(f.entries());body.variants=[{sku:body.sku,size:body.size,colour:body.colour,selling_price_lkr:body.selling_price_lkr,cost_price_lkr:body.cost_price_lkr}];["sku","size","colour","selling_price_lkr","cost_price_lkr"].forEach(k=>delete body[k]);try{await api("/api/admin/products",{method:"POST",body:JSON.stringify(body)});alert("Product added.");page("products")}catch(err){alert(err.message)}};
+   panel.append(form);
+   allProducts.forEach(p=>{
+    const c=el("div");c.className="card";c.append(el("h3",p.product_name+" — "+p.category),el("p",p.description||""));
+    const edit=el("button","Edit details");edit.onclick=async()=>{
+     const name=prompt("Product name",p.product_name);if(name===null)return;
+     const category=prompt("Category",p.category);if(category===null)return;
+     const brand=prompt("Brand",p.brand||"");if(brand===null)return;
+     const image=prompt("Image URL",p.image_url||"");if(image===null)return;
+     const description=prompt("Description",p.description||"");if(description===null)return;
+     try{await api("/api/admin/products/update",{method:"POST",body:JSON.stringify({product_id:p.product_id,product_name:name,category,brand,image_url:image,description})});page("products")}catch(err){alert(err.message)}
+    };
+    const status=el("button",p.is_active?"Deactivate product":"Reactivate product");status.onclick=async()=>{try{await api("/api/admin/products/status",{method:"POST",body:JSON.stringify({product_id:p.product_id,is_active:!p.is_active})});page("products")}catch(err){alert(err.message)}};
+    c.append(edit,status);
+    (p.variants||[]).forEach(v=>{const line=el("p",v.sku+" | "+(v.size||"") +" | "+(v.colour||"")+" | LKR "+v.selling_price_lkr+" | Good: "+v.good_stock+" | Damaged: "+v.damaged_stock);c.append(line)});
+    panel.append(c);
+   });
+  }
+  if(name==="inventory"){
+   allProducts=(await api("/api/admin/products")).products;
+   panel.innerHTML="<h1>Inventory</h1>";
+   allProducts.forEach(p=>(p.variants||[]).forEach(v=>{
+    const c=el("div");c.className="card";c.append(el("h3",p.product_name+" — "+v.sku),el("p","Good stock: "+v.good_stock+" | Damaged stock: "+v.damaged_stock));
+    const form=el("form");form.append(el("label","Movement type"));
+    const select=el("select");select.name="movement_type";
+    [["stock_received","Receive stock"],["opening_stock","Opening stock"],["mark_damaged","Mark as damaged"],["damaged_writeoff","Write off damaged stock"]].forEach(([value,label])=>{const o=el("option",label);o.value=value;select.append(o)});
+    form.append(select,field("Quantity","quantity","1","number"),field("Note","reference_note"));
+    const btn=el("button","Update stock");btn.type="submit";form.append(btn);
+    form.onsubmit=async e=>{e.preventDefault();const f=new FormData(form);try{await api("/api/admin/inventory",{method:"POST",body:JSON.stringify({variant_id:v.variant_id,movement_type:f.get("movement_type"),quantity:Number(f.get("quantity")),reference_note:f.get("reference_note")})});alert("Stock updated.");page("inventory")}catch(err){alert(err.message)}};
+    c.append(form);panel.append(c);
+   }));
+  }
+  if(name==="orders"){
+   const d=await api("/api/admin/orders");panel.innerHTML="<h1>Orders</h1>";
+   (d.orders||[]).forEach(o=>{
+    const c=el("div");c.className="card";
+    c.append(el("h3","Order #"+o.order_id+" — LKR "+Number(o.total_lkr).toLocaleString("en-LK")));
+    c.append(el("p",o.customer_name+" | "+o.phone));
+    c.append(el("p",o.delivery_address));
+    c.append(el("p","Payment: "+o.payment_method+" / "+o.payment_status+" | Order: "+o.order_status));
+    const status=el("select");["pending","processing","completed","cancelled"].forEach(s=>{const opt=el("option",s);opt.value=s;opt.selected=s===o.order_status;status.append(opt)});
+    const pay=el("select");["pending","paid","failed"].forEach(s=>{const opt=el("option",s);opt.value=s;opt.selected=s===o.payment_status;pay.append(opt)});
+    const btn=el("button","Save order");btn.onclick=async()=>{try{await api("/api/admin/orders/update",{method:"POST",body:JSON.stringify({order_id:o.order_id,order_status:status.value,payment_status:pay.value})});alert("Order updated.");page("orders")}catch(err){alert(err.message)}};
+    c.append(el("label","Order status"),status,el("label","Payment status"),pay,btn);panel.append(c);
+   });
+  }
+ }catch(err){panel.textContent=err.message}
+}
+document.querySelectorAll("[data-page]").forEach(b=>b.onclick=()=>page(b.dataset.page));
+document.getElementById("logout").onclick=async()=>{await fetch("/api/admin/logout",{method:"POST"});location.href="/admin/login"};
+page("dashboard");
+</script></body></html>`;
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const method = request.method;
+
+    try {
+      if (path === "/api/admin/login" && method === "POST") {
+        return await loginAdmin(request, env);
+      }
+
+      if (path === "/api/admin/logout" && method === "POST") {
+        return new Response(JSON.stringify({ success: true }), {
+          headers: {
+            "Content-Type": "application/json",
+            "Set-Cookie": clearSessionCookie(),
+            ...corsHeaders()
           }
-
-          grouped.get(row.product_id).variants.push({
-            variant_id: row.variant_id,
-            sku: row.sku,
-            size: row.size,
-            colour: row.colour,
-            selling_price_lkr: row.selling_price_lkr,
-            good_stock: row.good_stock
-          });
-        }
-
-        return Response.json([...grouped.values()], {
-          headers: { "Cache-Control": "no-store" }
         });
-      } catch (error) {
-        console.error("Shop products error:", error);
-        return Response.json({ error: "Unable to load products." }, { status: 500 });
       }
+
+      if (path === "/api/shop/products" && method === "GET") {
+        const products = await getProducts(env, false);
+        return json({ products: products.map(p => ({
+          ...p,
+          variants: p.variants.filter(v => v.is_active === 1)
+        })) });
+      }
+
+      if (path === "/api/shop/orders" && method === "POST") {
+        return await createOrder(request, env);
+      }
+
+      if (path === "/admin/login" || path === "/admin/login/") {
+        if (await requireAdmin(request, env)) {
+          return Response.redirect(new URL("/admin", request.url), 302);
+        }
+        return html(loginPage());
+      }
+
+      if (path === "/admin" || path === "/admin/") {
+        if (!await requireAdmin(request, env)) {
+          return Response.redirect(new URL("/admin/login", request.url), 302);
+        }
+        return html(adminPage());
+      }
+
+      if (path.startsWith("/api/admin/")) {
+        if (!await requireAdmin(request, env)) {
+          return json({ error: "Please log in again." }, 401);
+        }
+
+        if (path === "/api/admin/dashboard" && method === "GET") {
+          return json(await getDashboard(env));
+        }
+
+        if (path === "/api/admin/products" && method === "GET") {
+          return json({ products: await getProducts(env, true) });
+        }
+
+        if (path === "/api/admin/products" && method === "POST") {
+          return await createProduct(request, env);
+        }
+
+        if (path === "/api/admin/products/update" && method === "POST") {
+          return await updateProduct(request, env);
+        }
+
+        if (path === "/api/admin/products/status" && method === "POST") {
+          return await setProductStatus(request, env);
+        }
+
+        if (path === "/api/admin/variants" && method === "POST") {
+          return await addVariant(request, env);
+        }
+
+        if (path === "/api/admin/variants/status" && method === "POST") {
+          return await setVariantStatus(request, env);
+        }
+
+        if (path === "/api/admin/inventory" && method === "POST") {
+          return await addInventoryMovement(request, env);
+        }
+
+        if (path === "/api/admin/orders" && method === "GET") {
+          return json({ orders: await getOrders(env) });
+        }
+
+        if (path === "/api/admin/orders/update" && method === "POST") {
+          return await updateOrder(request, env);
+        }
+
+        return json({ error: "Admin API route not found." }, 404);
+      }
+
+      if (path === "/") {
+        return html(shopPage());
+      }
+
+      if (env.ASSETS) {
+        return env.ASSETS.fetch(request);
+      }
+
+      return new Response("Not found", { status: 404 });
+    } catch (error) {
+      return json({
+        error: "Something went wrong. Please try again.",
+        detail: env.ENVIRONMENT === "development" ? String(error) : undefined
+      }, 500);
     }
-
-    // Public checkout
-    if (path === "/api/shop/checkout" && request.method === "POST") {
-      if (!isSameOrigin(request, url)) {
-        return Response.json({ error: "Invalid request origin." }, { status: 403 });
-      }
-
-      let data;
-      try {
-        data = await request.json();
-      } catch {
-        return Response.json({ error: "Invalid checkout information." }, { status: 400 });
-      }
-
-      if (!data || typeof data !== "object" || Array.isArray(data)) {
-        return Response.json({ error: "Invalid checkout information." }, { status: 400 });
-      }
-
-      if (typeof data.customer_name !== "string" || data.customer_name.trim().length < 2 || data.customer_name.length > 120) {
-        return Response.json({ error: "Enter your full name." }, { status: 400 });
-      }
-      if (typeof data.phone !== "string" || data.phone.trim().length < 7 || data.phone.length > 30) {
-        return Response.json({ error: "Enter a valid phone number." }, { status: 400 });
-      }
-      if (typeof data.delivery_address !== "string" || data.delivery_address.trim().length < 5 || data.delivery_address.length > 1000) {
-        return Response.json({ error: "Enter your delivery address." }, { status: 400 });
-      }
-      if (!["cod", "bank_transfer"].includes(data.payment_method)) {
-        return Response.json({ error: "Select a valid payment method." }, { status: 400 });
-      }
-      if (!Array.isArray(data.items) || data.items.length < 1 || data.items.length > MAX_ORDER_ITEMS) {
-        return Response.json({ error: "Your cart is empty or contains too many items." }, { status: 400 });
-      }
-
-      const quantities = new Map();
-
-      for (const item of data.items) {
-        if (!item || !Number.isSafeInteger(item.variant_id) || item.variant_id <= 0 ||
-            !Number.isSafeInteger(item.quantity) || item.quantity <= 0 || item.quantity > MAX_ORDER_QUANTITY) {
-          return Response.json({ error: "Invalid product or quantity in your cart." }, { status: 400 });
-        }
-        quantities.set(item.variant_id, (quantities.get(item.variant_id) || 0) + item.quantity);
-      }
-
-      if (quantities.size > MAX_ORDER_ITEMS) {
-        return Response.json({ error: "Your cart contains too many different items." }, { status: 400 });
-      }
-
-      try {
-        const orderLines = [];
-        let subtotal = 0;
-
-        for (const [variantId, quantity] of quantities) {
-          const variant = await env.DB.prepare(`
-            SELECT v.variant_id, v.sku, v.size, v.colour, v.selling_price_lkr,
-              p.product_name,
-              COALESCE((
-                SELECT SUM(m.good_change)
-                FROM inventory_movements m
-                WHERE m.variant_id = v.variant_id
-              ), 0) AS good_stock
-            FROM product_variants v
-            JOIN products p ON p.product_id = v.product_id
-            WHERE v.variant_id = ? AND v.is_active = 1 AND p.is_active = 1
-          `).bind(variantId).first();
-
-          if (!variant) {
-            return Response.json({ error: "One of the products in your cart is no longer available." }, { status: 400 });
-          }
-
-          if (variant.good_stock < quantity) {
-            return Response.json({
-              error: `Not enough stock for ${variant.product_name} (${variant.size} / ${variant.colour}). Available: ${variant.good_stock}.`
-            }, { status: 409 });
-          }
-
-          const lineTotal = variant.selling_price_lkr * quantity;
-          subtotal += lineTotal;
-          orderLines.push({ ...variant, quantity, line_total: lineTotal });
-        }
-
-        if (!Number.isSafeInteger(subtotal) || subtotal <= 0) {
-          return Response.json({ error: "Invalid order total." }, { status: 400 });
-        }
-
-        // Configure delivery fee before public launch.
-        const deliveryFee = 0;
-        const total = subtotal + deliveryFee;
-
-        const orderResult = await env.DB.prepare(`
-          INSERT INTO orders
-            (customer_name, phone, delivery_address, payment_method,
-             payment_status, order_status, subtotal_lkr, delivery_fee_lkr, total_lkr)
-          VALUES (?, ?, ?, ?, 'pending', 'pending', ?, ?, ?)
-        `).bind(
-          data.customer_name.trim(),
-          data.phone.trim(),
-          data.delivery_address.trim(),
-          data.payment_method,
-          subtotal,
-          deliveryFee,
-          total
-        ).run();
-
-        const orderId = orderResult.meta.last_row_id;
-        if (!orderId) throw new Error("Could not create order ID.");
-
-        try {
-          const statements = [];
-
-          for (const line of orderLines) {
-            statements.push(env.DB.prepare(`
-              INSERT INTO order_items
-                (order_id, variant_id, product_name, sku, size, colour, quantity, unit_price_lkr, line_total_lkr)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).bind(
-              orderId, line.variant_id, line.product_name, line.sku,
-              line.size, line.colour, line.quantity,
-              line.selling_price_lkr, line.line_total
-            ));
-
-            statements.push(env.DB.prepare(`
-              INSERT INTO inventory_movements
-                (variant_id, movement_type, good_change, damaged_change, reference_note)
-              VALUES (?, 'sale', ?, 0, ?)
-            `).bind(
-              line.variant_id,
-              -line.quantity,
-              "Online order #" + orderId
-            ));
-          }
-
-          await env.DB.batch(statements);
-        } catch (error) {
-          await env.DB.prepare("DELETE FROM orders WHERE order_id = ?").bind(orderId).run();
-          throw error;
-        }
-
-        return Response.json({
-          success: true,
-          order_id: orderId,
-          customer_name: data.customer_name.trim(),
-          phone: data.phone.trim(),
-          delivery_address: data.delivery_address.trim(),
-          payment_method: data.payment_method,
-          order_status: "pending",
-          payment_status: "pending",
-          subtotal_lkr: subtotal,
-          delivery_fee_lkr: deliveryFee,
-          total_lkr: total,
-          items: orderLines.map(line => ({
-            product_name: line.product_name,
-            sku: line.sku,
-            size: line.size,
-            colour: line.colour,
-            quantity: line.quantity,
-            unit_price_lkr: line.selling_price_lkr,
-            line_total_lkr: line.line_total
-          })),
-          message: "Order placed successfully."
-        }, { headers: { "Cache-Control": "no-store" } });
-      } catch (error) {
-        console.error("Checkout error:", error);
-        const message = String(error?.message || "");
-
-        if (message.includes("INSUFFICIENT_GOOD_STOCK")) {
-          return Response.json({ error: "Stock has just changed. Please refresh your cart and try again." }, { status: 409 });
-        }
-
-        return Response.json({ error: "We could not complete your order. Please try again." }, { status: 500 });
-      }
-    }
-
-    // Database test
-    if (path === "/api/test-db") {
-      if (!await verifySession(request, env.SESSION_SECRET)) {
-        return new Response("Unauthorized", { status: 401 });
-      }
-
-      const result = await env.DB.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
-      ).all();
-
-      return Response.json({ success: true, tables: result.results });
-    }
-
-    // Admin login page
-    if (path === "/admin/login" && request.method === "GET") {
-      return new Response(loginPage, { headers: pageHeaders() });
-    }
-
-    // Admin login
-    if (path === "/api/admin/login" && request.method === "POST") {
-      if (!isSameOrigin(request, url)) return new Response("Invalid request origin", { status: 403 });
-
-      const ip = getClientIp(request);
-
-      await env.DB.prepare(
-        "DELETE FROM admin_login_attempts WHERE window_started_at < ?"
-      ).bind(Date.now() - 24 * 60 * 60 * 1000).run();
-
-      if (await isLoginBlocked(env, ip)) {
-        return new Response("Too many failed login attempts. Please try again after 15 minutes.", { status: 429 });
-      }
-
-      let form;
-      try {
-        form = await request.formData();
-      } catch {
-        return new Response("Invalid form submission", { status: 400 });
-      }
-
-      const password = form.get("password");
-
-      if (typeof password !== "string" || password.length > 256 || password !== env.ADMIN_PASSWORD) {
-        await recordFailedLogin(env, ip);
-        return new Response("Incorrect password", { status: 401 });
-
-      }
-
-      await clearLoginAttempts(env, ip);
-
-      const session = await createSession(env.SESSION_SECRET);
-
-      return new Response(null, {
-        status: 303,
-        headers: {
-          "Location": "/admin",
-          "Cache-Control": "no-store",
-          "Set-Cookie": `admin_session=${session}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=28800`
-        }
-      });
-    }
-
-    // Admin logout
-    if (path === "/api/admin/logout" && request.method === "POST") {
-      if (!isSameOrigin(request, url)) return new Response("Invalid request origin", { status: 403 });
-
-      return new Response(null, {
-        status: 303,
-        headers: {
-          "Location": "/admin/login",
-          "Cache-Control": "no-store",
-          "Set-Cookie": "admin_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
-        }
-      });
-    }
-
-    // Create product and variants
-    if (path === "/api/admin/products" && request.method === "POST") {
-      if (!await verifySession(request, env.SESSION_SECRET)) return Response.json({ error: "Unauthorized." }, { status: 401 });
-      if (!isSameOrigin(request, url)) return Response.json({ error: "Invalid request origin." }, { status: 403 });
-
-      let data;
-      try {
-        data = await request.json();
-      } catch {
-        return Response.json({ error: "Invalid JSON data." }, { status: 400 });
-      }
-
-      const validationError = validateProduct(data);
-      if (validationError) return Response.json({ error: validationError }, { status: 400 });
-
-      let productId;
-
-      try {
-        const result = await env.DB.prepare(`
-          INSERT INTO products (product_name, description, category, brand, image_url, is_active)
-          VALUES (?, ?, ?, ?, ?, 1)
-        `).bind(
-          data.product_name.trim(),
-          data.description.trim(),
-          data.category.trim(),
-          data.brand.trim(),
-          data.image_url.trim()
-        ).run();
-
-        productId = result.meta.last_row_id;
-        if (!productId) throw new Error("Could not retrieve product ID.");
-
-        const statements = data.variants.map((v, i) => {
-          const sku = "IK-" + String(productId).padStart(4, "0") + "-" + String(i + 1).padStart(3, "0");
-
-          return env.DB.prepare(`
-            INSERT INTO product_variants
-              (product_id, sku, size, colour, selling_price_lkr, cost_price_lkr, is_active)
-            VALUES (?, ?, ?, ?, ?, ?, 1)
-          `).bind(
-            productId, sku, v.size.trim(), v.colour.trim(),
-            v.selling_price_lkr, v.cost_price_lkr
-          );
-        });
-
-        await env.DB.batch(statements);
-
-        return Response.json({
-          success: true,
-          product_id: productId,
-          skus: data.variants.map((v, i) =>
-            "IK-" + String(productId).padStart(4, "0") + "-" + String(i + 1).padStart(3, "0")
-          )
-        });
-      } catch (error) {
-        console.error("Product save failed:", error);
-
-        if (productId) {
-          await env.DB.prepare("DELETE FROM product_variants WHERE product_id = ?").bind(productId).run();
-          await env.DB.prepare("DELETE FROM products WHERE product_id = ?").bind(productId).run();
-        }
-
-        return Response.json({ error: "The product could not be saved. Please try again." }, { status: 500 });
-      }
-    }
-
-    // -------------------- PRODUCT DETAILS API --------------------
-
-    if (path === "/api/admin/products/details" && request.method === "GET") {
-      if (!await verifySession(request, env.SESSION_SECRET)) {
-        return Response.json({ error: "Unauthorized." }, { status: 401 });
-      }
-
-      const id = Number(url.searchParams.get("id"));
-
-      if (!Number.isSafeInteger(id) || id <= 0) {
-        return Response.json({ error: "Invalid product ID." }, { status: 400 });
-      }
-
-      try {
-        const product = await env.DB.prepare(`
-          SELECT product_id, product_name, description, category,
-                 brand, image_url, is_active
-          FROM products
-          WHERE product_id = ?
-        `).bind(id).first();
-
-        if (!product) {
-          return Response.json({ error: "Product not found." }, { status: 404 });
-        }
-
-        const variants = await env.DB.prepare(`
-          SELECT
-            v.variant_id, v.sku, v.size, v.colour,
-            v.selling_price_lkr, v.cost_price_lkr, v.is_active,
-            COALESCE(SUM(m.good_change), 0) AS good_stock,
-            COALESCE(SUM(m.damaged_change), 0) AS damaged_stock
-          FROM product_variants v
-          LEFT JOIN inventory_movements m ON m.variant_id = v.variant_id
-          WHERE v.product_id = ?
-          GROUP BY v.variant_id
-          ORDER BY v.variant_id
-        `).bind(id).all();
-
-        return Response.json({
-          product,
-          variants: variants.results
-        }, {
-          headers: { "Cache-Control": "no-store" }
-        });
-      } catch (error) {
-        console.error("Product details error:", error);
-        return Response.json({ error: "Unable to load product details." }, { status: 500 });
-      }
-    }
-
-    // -------------------- UPDATE PRODUCT API --------------------
-
-    if (path === "/api/admin/products/update" && request.method === "POST") {
-      if (!await verifySession(request, env.SESSION_SECRET)) {
-        return Response.json({ error: "Unauthorized." }, { status: 401 });
-      }
-
-      if (!isSameOrigin(request, url)) {
-        return Response.json({ error: "Invalid request origin." }, { status: 403 });
-      }
-
-      try {
-        const data = await request.json();
-        const id = Number(data.product_id);
-
-        if (!Number.isSafeInteger(id) || id <= 0) {
-          return Response.json({ error: "Invalid product ID." }, { status: 400 });
-        }
-
-        if (!Array.isArray(data.variants) || data.variants.length < 1 || data.variants.length > 50) {
-          return Response.json({ error: "Add between 1 and 50 variants." }, { status: 400 });
-        }
-
-        const normalizedVariants = data.variants.map(v => ({
-          size: v.size,
-          colour: v.colour,
-          selling_price_lkr: v.selling_price_lkr,
-          cost_price_lkr: v.cost_price_lkr
-        }));
-
-        const validationError = validateProduct({
-          product_name: data.product_name,
-          category: data.category,
-          brand: data.brand,
-          description: data.description,
-          image_url: data.image_url,
-          variants: normalizedVariants
-        });
-
-        if (validationError) {
-          return Response.json({ error: validationError }, { status: 400 });
-        }
-
-        for (const v of data.variants) {
-          if (v.is_active !== undefined && typeof v.is_active !== "boolean") {
-            return Response.json({ error: "Invalid variant status." }, { status: 400 });
-          }
-
-          if (v.variant_id !== null && v.variant_id !== undefined &&
-              (!Number.isSafeInteger(Number(v.variant_id)) || Number(v.variant_id) <= 0)) {
-            return Response.json({ error: "Invalid variant ID." }, { status: 400 });
-          }
-        }
-
-        const product = await env.DB.prepare(
-          "SELECT product_id FROM products WHERE product_id = ?"
-        ).bind(id).first();
-
-        if (!product) {
-          return Response.json({ error: "Product not found." }, { status: 404 });
-        }
-
-        const existingResult = await env.DB.prepare(`
-          SELECT variant_id, sku
-          FROM product_variants
-          WHERE product_id = ?
-        `).bind(id).all();
-
-        const existing = existingResult.results;
-        const existingIds = new Set(existing.map(v => Number(v.variant_id)));
-        const submittedIds = new Set();
-
-        for (const v of data.variants) {
-          if (v.variant_id !== null && v.variant_id !== undefined) {
-            const variantId = Number(v.variant_id);
-
-            if (!existingIds.has(variantId) || submittedIds.has(variantId)) {
-              return Response.json({
-                error: "A submitted variant does not belong to this product."
-              }, { status: 400 });
-            }
-
-            submittedIds.add(variantId);
-          }
-        }
-
-        let nextSkuNumber = Math.max(
-          0,
-          ...existing.map(v => {
-            const parts = String(v.sku).split("-");
-            return Number(parts[parts.length - 1]) || 0;
-          })
-        ) + 1;
-
-        const statements = [];
-
-        statements.push(env.DB.prepare(`
-          UPDATE products
-          SET product_name = ?,
-              description = ?,
-              category = ?,
-              brand = ?,
-              image_url = ?
-          WHERE product_id = ?
-        `).bind(
-          data.product_name.trim(),
-          data.description || "",
-          data.category.trim(),
-          data.brand || "",
-          data.image_url || "",
-          id
-        ));
-
-        for (const v of data.variants) {
-
-          if (v.variant_id !== null && v.variant_id !== undefined) {
-            statements.push(env.DB.prepare(`
-              UPDATE product_variants
-              SET size = ?,
-                  colour = ?,
-                  selling_price_lkr = ?,
-                  cost_price_lkr = ?,
-                  is_active = ?
-              WHERE variant_id = ? AND product_id = ?
-            `).bind(
-              v.size.trim(),
-              v.colour.trim(),
-              Number(v.selling_price_lkr),
-              v.cost_price_lkr === null || v.cost_price_lkr === "" ? null : Number(v.cost_price_lkr),
-              v.is_active === false ? 0 : 1,
-              Number(v.variant_id),
-              id
-            ));
-          } else {
-            const sku = "IK-" +
-              String(id).padStart(4, "0") + "-" +
-              String(nextSkuNumber++).padStart(3, "0");
-
-            statements.push(env.DB.prepare(`
-              INSERT INTO product_variants
-                (product_id, sku, size, colour, selling_price_lkr,
-                 cost_price_lkr, is_active)
-              VALUES (?, ?, ?, ?, ?, ?, 1)
-            `).bind(
-              id,
-              sku,
-              v.size.trim(),
-              v.colour.trim(),
-              Number(v.selling_price_lkr),
-              v.cost_price_lkr === null || v.cost_price_lkr === "" ? null : Number(v.cost_price_lkr)
-            ));
-          }
-        }
-
-        // Omitted old variants are deactivated, never deleted.
-        for (const oldVariant of existing) {
-          if (!submittedIds.has(Number(oldVariant.variant_id))) {
-            statements.push(env.DB.prepare(`
-              UPDATE product_variants
-              SET is_active = 0
-              WHERE variant_id = ? AND product_id = ?
-            `).bind(oldVariant.variant_id, id));
-          }
-        }
-
-        await env.DB.batch(statements);
-
-        return Response.json({ success: true });
-      } catch (error) {
-        console.error("Product update error:", error);
-        return Response.json({
-          error: error.message || "Unable to update product."
-        }, { status: 400 });
-      }
-    }
-
-    // -------------------- PRODUCT STATUS API --------------------
-
-    if (path === "/api/admin/products/status" && request.method === "POST") {
-      if (!await verifySession(request, env.SESSION_SECRET)) {
-        return Response.json({ error: "Unauthorized." }, { status: 401 });
-      }
-
-      if (!isSameOrigin(request, url)) {
-        return Response.json({ error: "Invalid request origin." }, { status: 403 });
-      }
-
-      try {
-        const data = await request.json();
-        const id = Number(data.product_id);
-
-        if (!Number.isSafeInteger(id) || id <= 0 ||
-            (data.is_active !== 0 && data.is_active !== 1)) {
-          return Response.json({ error: "Invalid product status details." }, { status: 400 });
-        }
-
-        const result = await env.DB.prepare(`
-          UPDATE products
-          SET is_active = ?
-          WHERE product_id = ?
-        `).bind(data.is_active, id).run();
-
-        if (!result.meta.changes) {
-          return Response.json({ error: "Product not found." }, { status: 404 });
-        }
-
-        return Response.json({ success: true });
-      } catch (error) {
-        console.error("Product status error:", error);
-        return Response.json({ error: "Unable to update product status." }, { status: 400 });
-      }
-    }
-
-    // Products admin page
-    if (path === "/admin/products" && request.method === "GET") {
-      if (!await verifySession(request, env.SESSION_SECRET)) {
-        return Response.redirect(`${url.origin}/admin/login`, 303);
-      }
-
-      try {
-        const result = await env.DB.prepare(`
-          SELECT p.product_id, p.product_name, p.category, p.brand, p.is_active,
-            COUNT(v.variant_id) AS variant_count
-          FROM products p
-          LEFT JOIN product_variants v ON p.product_id = v.product_id
-          GROUP BY p.product_id, p.product_name, p.category, p.brand, p.is_active
-          ORDER BY p.product_id DESC
-        `).all();
-
-        return new Response(productsPage(result.results), { headers: pageHeaders() });
-      } catch (error) {
-        console.error(error);
-        return new Response("Unable to load products.", { status: 500 });
-      }
-    }
-
-    // -------------------- INVENTORY MOVEMENT API --------------------
-
-    if (path === "/api/admin/inventory/movements" && request.method === "POST") {
-      if (!await verifySession(request, env.SESSION_SECRET)) {
-        return Response.json({ error: "Unauthorized." }, { status: 401 });
-      }
-
-      if (!isSameOrigin(request, url)) {
-        return Response.json({ error: "Invalid request origin." }, { status: 403 });
-      }
-
-      let data;
-      try {
-        data = await request.json();
-      } catch {
-        return Response.json({ error: "Invalid JSON data." }, { status: 400 });
-      }
-
-      if (!data || !Number.isSafeInteger(data.variant_id) || data.variant_id <= 0) {
-        return Response.json({ error: "Select a valid product variant." }, { status: 400 });
-      }
-
-      if (!Number.isSafeInteger(data.quantity) || data.quantity <= 0 || data.quantity > 1000000) {
-        return Response.json({ error: "Enter a valid quantity." }, { status: 400 });
-      }
-
-      if (typeof data.reference_note !== "string" || data.reference_note.length > 250) {
-        return Response.json({ error: "The note must be 250 characters or fewer." }, { status: 400 });
-      }
-
-      const changes = calculateMovement(data.movement_type, data.quantity);
-      if (!changes) return Response.json({ error: "Select a valid stock movement type." }, { status: 400 });
-
-      try {
-        const variant = await env.DB.prepare(
-          "SELECT variant_id FROM product_variants WHERE variant_id = ? AND is_active = 1"
-        ).bind(data.variant_id).first();
-
-        if (!variant) return Response.json({ error: "Product variant not found." }, { status: 404 });
-
-        const current = await env.DB.prepare(`
-          SELECT COALESCE(SUM(good_change),0) AS good_stock,
-                 COALESCE(SUM(damaged_change),0) AS damaged_stock
-          FROM inventory_movements WHERE variant_id = ?
-        `).bind(data.variant_id).first();
-
-        if (current.good_stock + changes.good < 0) {
-          return Response.json({ error: "Not enough good stock." }, { status: 400 });
-        }
-
-        if (current.damaged_stock + changes.damaged < 0) {
-          return Response.json({ error: "Not enough damaged stock." }, { status: 400 });
-        }
-
-        await env.DB.prepare(`
-          INSERT INTO inventory_movements
-            (variant_id, movement_type, good_change, damaged_change, reference_note)
-          VALUES (?, ?, ?, ?, ?)
-        `).bind(
-          data.variant_id,
-          data.movement_type,
-          changes.good,
-          changes.damaged,
-          data.reference_note.trim() || null
-        ).run();
-
-        return Response.json({ success: true, message: "Stock movement saved." });
-      } catch (error) {
-        console.error("Inventory movement error:", error);
-
-        if (String(error?.message || "").includes("INSUFFICIENT_")) {
-          return Response.json({ error: "Stock has changed. Refresh the page and try again." }, { status: 409 });
-        }
-
-        return Response.json({ error: "Unable to update stock." }, { status: 500 });
-      }
-    }
-
-    // Inventory page
-    if (path === "/admin/inventory" && request.method === "GET") {
-      if (!await verifySession(request, env.SESSION_SECRET)) {
-        return Response.redirect(`${url.origin}/admin/login`, 303);
-      }
-
-      try {
-        const [variants, history] = await Promise.all([
-          env.DB.prepare(`
-            SELECT v.variant_id, v.sku, v.size, v.colour, v.selling_price_lkr, p.product_name,
-              COALESCE(SUM(m.good_change),0) AS good_stock,
-              COALESCE(SUM(m.damaged_change),0) AS damaged_stock
-            FROM product_variants v
-            JOIN products p ON p.product_id = v.product_id
-            LEFT JOIN inventory_movements m ON m.variant_id = v.variant_id
-            WHERE v.is_active = 1 AND p.is_active = 1
-            GROUP BY v.variant_id, v.sku, v.size, v.colour, v.selling_price_lkr, p.product_name
-            ORDER BY p.product_name, v.size, v.colour
-          `).all(),
-
-          env.DB.prepare(`
-            SELECT m.movement_type, m.good_change, m.damaged_change, m.reference_note, m.created_at,
-              v.sku, p.product_name
-            FROM inventory_movements m
-            JOIN product_variants v ON v.variant_id = m.variant_id
-            JOIN products p ON p.product_id = v.product_id
-            ORDER BY m.movement_id DESC LIMIT 100
-          `).all()
-        ]);
-
-        return new Response(inventoryPage(variants.results, history.results), { headers: pageHeaders() });
-      } catch (error) {
-        console.error(error);
-        return new Response("Unable to load inventory.", { status: 500 });
-      }
-    }
-
-    // -------------------- UPDATE ORDER API --------------------
-
-    if (path === "/api/admin/orders/update" && request.method === "POST") {
-      if (!await verifySession(request, env.SESSION_SECRET)) {
-
-        return Response.json({ error: "Unauthorized." }, { status: 401 });
-      }
-
-      if (!isSameOrigin(request, url)) {
-        return Response.json({ error: "Invalid request origin." }, { status: 403 });
-      }
-
-      let data;
-      try {
-        data = await request.json();
-      } catch {
-        return Response.json({ error: "Invalid request data." }, { status: 400 });
-      }
-
-      const validOrderStatuses = [
-        "pending", "confirmed", "processing",
-        "shipped", "delivered", "cancelled"
-      ];
-
-      const validPaymentStatuses = [
-        "pending", "paid", "failed", "refunded"
-      ];
-
-      if (!data || !Number.isSafeInteger(data.order_id) || data.order_id <= 0 ||
-          !validOrderStatuses.includes(data.order_status) ||
-          !validPaymentStatuses.includes(data.payment_status)) {
-        return Response.json({ error: "Invalid order information." }, { status: 400 });
-      }
-
-      try {
-        const current = await env.DB.prepare(
-          "SELECT order_status FROM orders WHERE order_id = ?"
-        ).bind(data.order_id).first();
-
-        if (!current) {
-          return Response.json({ error: "Order not found." }, { status: 404 });
-        }
-
-        if (current.order_status === "cancelled" && data.order_status !== "cancelled") {
-          return Response.json({ error: "Cancelled orders cannot be reopened." }, { status: 409 });
-        }
-
-        if (current.order_status === "delivered" && data.order_status !== "delivered") {
-          return Response.json({ error: "Delivered orders cannot be reopened or changed." }, { status: 409 });
-        }
-
-        if (current.order_status === "shipped" &&
-            !["shipped", "delivered", "cancelled"].includes(data.order_status)) {
-          return Response.json({ error: "A shipped order cannot move backwards." }, { status: 409 });
-        }
-
-        if (current.order_status === "processing" &&
-            !["processing", "shipped", "cancelled"].includes(data.order_status)) {
-          return Response.json({ error: "A processing order cannot move backwards." }, { status: 409 });
-        }
-
-        if (current.order_status === "confirmed" &&
-            !["confirmed", "processing", "shipped", "cancelled"].includes(data.order_status)) {
-          return Response.json({ error: "A confirmed order cannot move backwards." }, { status: 409 });
-        }
-
-        if (data.order_status === "cancelled" && data.payment_status === "paid") {
-          return Response.json({
-            error: "A cancelled order cannot remain marked as paid. Record a refund if payment was received."
-          }, { status: 400 });
-        }
-
-        if (current.order_status !== "cancelled" && data.order_status === "cancelled") {
-          const referenceNote = "Stock restored for cancelled order #" + data.order_id;
-
-          const results = await env.DB.batch([
-            env.DB.prepare(`
-              UPDATE orders
-              SET order_status = 'cancelled', payment_status = ?
-              WHERE order_id = ?
-                AND order_status NOT IN ('cancelled', 'delivered')
-            `).bind(data.payment_status, data.order_id),
-
-            env.DB.prepare(`
-              INSERT INTO inventory_movements
-                (variant_id, movement_type, good_change, damaged_change, reference_note)
-              SELECT variant_id, 'cancellation', quantity, 0, ?
-              FROM order_items
-              WHERE order_id = ? AND changes() = 1
-            `).bind(referenceNote, data.order_id)
-          ]);
-
-          if (!results[0]?.meta?.changes) {
-            return Response.json({
-              error: "This order has already been changed. Refresh the page."
-            }, { status: 409 });
-          }
-        } else {
-          await env.DB.prepare(`
-            UPDATE orders
-            SET order_status = ?, payment_status = ?
-            WHERE order_id = ?
-          `).bind(data.order_status, data.payment_status, data.order_id).run();
-        }
-
-        return Response.json({
-          success: true,
-          message: "Order updated successfully."
-        });
-      } catch (error) {
-        console.error("Order update error:", error);
-        return Response.json({ error: "Unable to update this order." }, { status: 500 });
-      }
-    }
-
-    // -------------------- ADMIN ORDERS PAGE --------------------
-
-    if (path === "/admin/orders" && request.method === "GET") {
-      if (!await verifySession(request, env.SESSION_SECRET)) {
-        return Response.redirect(`${url.origin}/admin/login`, 303);
-      }
-
-      try {
-        const [orders, items] = await Promise.all([
-          env.DB.prepare(`
-            SELECT order_id, customer_name, phone, delivery_address,
-              payment_method, payment_status, order_status,
-              subtotal_lkr, delivery_fee_lkr, total_lkr, created_at
-            FROM orders
-            ORDER BY order_id DESC LIMIT 200
-          `).all(),
-
-          env.DB.prepare(`
-            SELECT order_id, product_name, sku, size, colour,
-              quantity, unit_price_lkr, line_total_lkr
-            FROM order_items
-            ORDER BY order_item_id
-          `).all()
-        ]);
-
-        return new Response(
-          ordersPage(orders.results, items.results),
-          { headers: pageHeaders() }
-        );
-      } catch (error) {
-        console.error(error);
-        return new Response("Unable to load orders.", { status: 500 });
-      }
-    }
-
-    // -------------------- UPDATED DASHBOARD --------------------
-
-    if (path === "/admin" && request.method === "GET") {
-      if (!await verifySession(request, env.SESSION_SECRET)) {
-        return Response.redirect(`${url.origin}/admin/login`, 303);
-      }
-
-      try {
-        const [products, variants, orderStats] = await Promise.all([
-          env.DB.prepare(
-            "SELECT COUNT(*) AS total FROM products WHERE is_active = 1"
-          ).first(),
-
-          env.DB.prepare(
-            "SELECT COUNT(*) AS total FROM product_variants WHERE is_active = 1"
-          ).first(),
-
-          env.DB.prepare(`
-            SELECT
-              COUNT(*) AS total_orders,
-              SUM(CASE WHEN order_status = 'pending' THEN 1 ELSE 0 END) AS pending_orders,
-              SUM(CASE WHEN order_status = 'delivered' THEN 1 ELSE 0 END) AS completed_orders,
-              SUM(CASE WHEN order_status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_orders,
-              COALESCE(
-                SUM(
-                  CASE
-                    WHEN order_status != 'cancelled' THEN total_lkr
-                    ELSE 0
-                  END
-                ),
-                0
-              ) AS order_value
-            FROM orders
-          `).first()
-        ]);
-
-        return new Response(dashboardPage({
-          products: products.total,
-          variants: variants.total,
-          totalOrders: orderStats.total_orders || 0,
-          pendingOrders: orderStats.pending_orders || 0,
-          completedOrders: orderStats.completed_orders || 0,
-          cancelledOrders: orderStats.cancelled_orders || 0,
-          orderValue: orderStats.order_value || 0
-        }), { headers: pageHeaders() });
-
-      } catch (error) {
-        console.error(error);
-        return new Response("Unable to load dashboard.", { status: 500 });
-      }
-    }
-
-    return env.ASSETS.fetch(request);
   }
 };
