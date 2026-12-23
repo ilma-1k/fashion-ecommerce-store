@@ -18,7 +18,11 @@ const BANK_DETAILS = {
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8" }
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
   });
 }
 
@@ -335,7 +339,6 @@ async function createProduct(request, env) {
     return json({ error: "Too many variants." }, 400);
   }
 
-  // Validate all variant prices before inserting the product.
   const preparedVariants = [];
 
   for (const variant of body.variants) {
@@ -834,6 +837,73 @@ async function createOrder(request, env) {
   });
 }
 
+// CUSTOMER ORDER TRACKING
+async function trackCustomerOrder(request, env) {
+  const url = new URL(request.url);
+  const orderId = safeNumber(url.searchParams.get("order_id"), 1);
+  const phone = String(url.searchParams.get("phone") || "").trim();
+
+  if (!orderId || !phone || phone.length > 30) {
+    return json({
+      error: "Enter your order number and checkout phone number."
+    }, 400);
+  }
+
+  // Both the order number and phone number must match.
+  const order = await env.DB.prepare(`
+    SELECT *
+    FROM orders
+    WHERE order_id = ? AND phone = ?
+    LIMIT 1
+  `).bind(orderId, phone).first();
+
+  // Use the same message for a missing order and a mismatched phone.
+  if (!order) {
+    return json({
+      error: "We couldn't find an order matching those details. Check your order number and phone number."
+    }, 404);
+  }
+
+  const result = await env.DB.prepare(`
+    SELECT
+      product_name,
+      sku,
+      size,
+      colour,
+      quantity,
+      unit_price_lkr,
+      line_total_lkr
+    FROM order_items
+    WHERE order_id = ?
+    ORDER BY rowid ASC
+  `).bind(orderId).all();
+
+  return json({
+    success: true,
+    order: {
+      order_id: order.order_id,
+      customer_name: order.customer_name,
+      delivery_address: order.delivery_address,
+      payment_method: order.payment_method,
+      payment_status: order.payment_status,
+      order_status: order.order_status,
+      subtotal_lkr: order.subtotal_lkr,
+      delivery_fee_lkr: order.delivery_fee_lkr,
+      total_lkr: order.total_lkr,
+      created_at: order.created_at || null,
+      items: (result.results || []).map(item => ({
+        product_name: item.product_name,
+        sku: item.sku,
+        size: item.size,
+        colour: item.colour,
+        quantity: item.quantity,
+        unit_price_lkr: item.unit_price_lkr,
+        line_total_lkr: item.line_total_lkr
+      }))
+    }
+  });
+}
+
 const styles = `
 :root{
   --ivory:#faf8f2;
@@ -941,6 +1011,26 @@ footer{
   background:var(--beige);
   margin-top:50px;
 }
+.track-result{
+  margin-top:20px;
+  padding:18px;
+  background:var(--ivory);
+  border:1px solid var(--beige);
+  border-radius:5px;
+}
+.track-result h3{margin-top:0}
+.track-item{
+  padding:12px 0;
+  border-bottom:1px solid #e8e2d8;
+}
+.track-status{
+  display:inline-block;
+  padding:7px 12px;
+  background:var(--beige);
+  border-radius:3px;
+  font-size:13px;
+  font-weight:bold;
+}
 @media(max-width:600px){
   header{align-items:flex-start}
   table{font-size:12px}
@@ -967,6 +1057,7 @@ function shopPage() {
     <a href="/">Home</a>
     <a href="#products">Shop</a>
     <a href="#cart">Cart (<span id="cartCount">0</span>)</a>
+    <a href="#track-order">Track Order</a>
   </nav>
 </header>
 
@@ -1028,18 +1119,61 @@ function shopPage() {
 
     <p id="checkoutMessage"></p>
   </section>
+
+  <section id="track-order" class="card">
+    <h2>Track My Order</h2>
+    <p>Already placed an order? Enter your order number and the phone number you used at checkout to view your order details.</p>
+
+    <form id="trackForm">
+      <label>Order number</label>
+      <input
+        name="order_id"
+        type="number"
+        min="1"
+        step="1"
+        required
+        placeholder="Example: 1"
+      >
+
+      <label>Checkout phone number</label>
+      <input
+        name="phone"
+        type="tel"
+        maxlength="30"
+        required
+        placeholder="Enter the same phone number used at checkout"
+      >
+
+      <button type="submit" id="trackButton">Find My Order</button>
+    </form>
+
+    <p id="trackMessage" role="status"></p>
+    <div id="trackResult"></div>
+  </section>
 </main>
 
 <footer>I.F.O. · Galle, Sri Lanka</footer>
 
 <script>
 let products = [];
-let cart = JSON.parse(localStorage.getItem("ik_cart") || "{}");
+let cart = {};
 
-const money = n => Number(n).toLocaleString("en-LK");
+try {
+  const savedCart =
+    localStorage.getItem("ifo_cart") ||
+    localStorage.getItem("ik_cart") ||
+    "{}";
+
+  const parsedCart = JSON.parse(savedCart);
+  cart = parsedCart && typeof parsedCart === "object" ? parsedCart : {};
+} catch {
+  cart = {};
+}
+
+const money = n => Number(n || 0).toLocaleString("en-LK");
 
 function save() {
-  localStorage.setItem("ik_cart", JSON.stringify(cart));
+  localStorage.setItem("ifo_cart", JSON.stringify(cart));
   renderCart();
 }
 
@@ -1102,7 +1236,7 @@ async function loadProducts() {
 
         button.onclick = () => {
           cart[variant.variant_id] =
-            (cart[variant.variant_id] || 0) + 1;
+            (Number(cart[variant.variant_id]) || 0) + 1;
 
           if (cart[variant.variant_id] > variant.good_stock) {
             cart[variant.variant_id] = variant.good_stock;
@@ -1152,14 +1286,14 @@ function renderCart() {
       v => String(v.variant_id) === id
     );
 
-    if (!variant) {
+    if (!variant || !Number.isInteger(Number(quantity)) || Number(quantity) < 1) {
       delete cart[id];
       return;
     }
 
-    const line = variant.selling_price_lkr * quantity;
+    const line = variant.selling_price_lkr * Number(quantity);
     total += line;
-    count += quantity;
+    count += Number(quantity);
 
     const row = document.createElement("p");
 
@@ -1192,8 +1326,150 @@ function renderCart() {
   document.getElementById("cartTotal").textContent = money(total);
   document.getElementById("cartCount").textContent = count;
 
-  localStorage.setItem("ik_cart", JSON.stringify(cart));
+  localStorage.setItem("ifo_cart", JSON.stringify(cart));
 }
+
+function displayTrackedOrder(order) {
+  const result = document.getElementById("trackResult");
+  result.innerHTML = "";
+
+  const box = document.createElement("div");
+  box.className = "track-result";
+
+  const heading = document.createElement("h3");
+  heading.textContent = "Order #" + order.order_id;
+  box.append(heading);
+
+  const status = document.createElement("p");
+  status.className = "track-status";
+
+  const statusLabels = {
+    pending: "Pending",
+    processing: "Processing",
+    completed: "Completed / Delivered",
+    cancelled: "Cancelled"
+  };
+
+  status.textContent =
+    "Order status: " +
+    (statusLabels[order.order_status] || order.order_status);
+
+  box.append(status);
+
+  const payment = document.createElement("p");
+  payment.textContent =
+    "Payment status: " + order.payment_status;
+  box.append(payment);
+
+  const method = document.createElement("p");
+  method.textContent =
+    "Payment method: " +
+    (order.payment_method === "cash_on_delivery"
+      ? "Cash on delivery"
+      : "Bank transfer");
+  box.append(method);
+
+  const customer = document.createElement("p");
+  customer.textContent = "Customer: " + order.customer_name;
+  box.append(customer);
+
+  const address = document.createElement("p");
+  address.textContent = "Delivery address: " + order.delivery_address;
+  box.append(address);
+
+  if (order.created_at) {
+    const date = document.createElement("p");
+    date.textContent = "Order date: " + order.created_at;
+    box.append(date);
+  }
+
+  const itemsHeading = document.createElement("h3");
+  itemsHeading.textContent = "Items ordered";
+  box.append(itemsHeading);
+
+  (order.items || []).forEach(item => {
+    const line = document.createElement("div");
+    line.className = "track-item";
+
+    const name = document.createElement("strong");
+    name.textContent = item.product_name;
+    line.append(name);
+
+    const details = document.createElement("p");
+    details.textContent =
+      [
+        item.size,
+        item.colour,
+        "Quantity: " + item.quantity
+      ].filter(Boolean).join(" · ");
+    line.append(details);
+
+    const price = document.createElement("p");
+    price.textContent =
+      "LKR " + money(item.line_total_lkr);
+    line.append(price);
+
+    box.append(line);
+  });
+
+  const subtotal = document.createElement("p");
+  subtotal.textContent =
+    "Subtotal: LKR " + money(order.subtotal_lkr);
+  box.append(subtotal);
+
+  const delivery = document.createElement("p");
+  delivery.textContent =
+    "Delivery fee: LKR " + money(order.delivery_fee_lkr);
+  box.append(delivery);
+
+  const total = document.createElement("h3");
+  total.textContent =
+    "Total: LKR " + money(order.total_lkr);
+  box.append(total);
+
+  result.append(box);
+}
+
+document.getElementById("trackForm").onsubmit = async event => {
+  event.preventDefault();
+
+  const formData = new FormData(event.target);
+  const orderId = String(formData.get("order_id") || "").trim();
+  const phone = String(formData.get("phone") || "").trim();
+
+  const message = document.getElementById("trackMessage");
+  const result = document.getElementById("trackResult");
+  const button = document.getElementById("trackButton");
+
+  message.textContent = "Looking for your order...";
+  result.innerHTML = "";
+  button.disabled = true;
+
+  try {
+    const params = new URLSearchParams({
+      order_id: orderId,
+      phone
+    });
+
+    const response = await fetch(
+      "/api/shop/orders/track?" + params.toString(),
+      { cache: "no-store" }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error || "Could not find your order.");
+    }
+
+    displayTrackedOrder(data.order);
+    message.textContent = "Your order details are below.";
+  } catch (error) {
+    message.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
 
 document.getElementById("checkoutForm").onsubmit = async event => {
   event.preventDefault();
@@ -1215,7 +1491,7 @@ document.getElementById("checkoutForm").onsubmit = async event => {
     items: Object.entries(cart).map(
       ([variant_id, quantity]) => ({
         variant_id: Number(variant_id),
-        quantity
+        quantity: Number(quantity)
       })
     )
   };
@@ -1243,11 +1519,26 @@ document.getElementById("checkoutForm").onsubmit = async event => {
       result.order_id +
       ". Total: LKR " +
       money(result.total_lkr) +
-      ".";
+      ". Please save your order number and use Track My Order below to view your order.";
 
     cart = {};
     save();
     form.reset();
+
+    document.querySelector(
+      'input[name="order_id"]'
+    ).value = result.order_id;
+
+    document.getElementById("track-order").scrollIntoView({
+      behavior: "smooth"
+    });
+
+    document.querySelector(
+      '#trackForm input[name="phone"]'
+    ).value = body.phone;
+
+    document.getElementById("trackMessage").textContent =
+      "Your order number and phone number have been filled in. Click Find My Order to view your order details.";
   } catch (error) {
     message.textContent = error.message;
   }
@@ -1847,6 +2138,13 @@ export default {
             )
           }))
         });
+      }
+
+      if (
+        path === "/api/shop/orders/track" &&
+        method === "GET"
+      ) {
+        return await trackCustomerOrder(request, env);
       }
 
       if (path === "/api/shop/orders" && method === "POST") {
