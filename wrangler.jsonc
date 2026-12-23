@@ -4,10 +4,11 @@
   "name": "fashion-ecommerce-store",
   "main": "src/index.js",
   "compatibility_date": "2026-12-18",
-  "assets": {
-    "directory": "./",
-    "binding": "ASSETS"
-  },
+ "assets": {
+  "directory": "./",
+  "binding": "ASSETS",
+  "run_worker_first": true
+},
   "d1_databases": [
     {
       "binding": "DB",
