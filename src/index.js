@@ -2396,3 +2396,400 @@ async function page(name) {
 
         const del = el("button", "Delete product");
         del.className = "danger";
+        del.onclick = async () => {
+          if (!confirm("Permanently delete " + product.product_name + "? This cannot be undone.")) {
+            return;
+          }
+          try {
+            await api("/api/admin/products/delete", {
+              method: "POST",
+              body: JSON.stringify({
+                product_id: product.product_id
+              })
+            });
+            alert("Product deleted.");
+            page("products");
+          } catch (error) {
+            alert(error.message);
+          }
+        };
+
+        card.append(edit, status, del);
+
+        (product.variants || []).forEach(variant => {
+          card.append(el(
+            "p",
+            variant.sku +
+            " | " + (variant.size || "") +
+            " | " + (variant.colour || "") +
+            " | LKR " + variant.selling_price_lkr +
+            " | Good: " + variant.good_stock +
+            " | Damaged: " + variant.damaged_stock
+          ));
+        });
+
+        panel.append(card);
+      });
+    }
+
+    if (name === "inventory") {
+      allProducts = (await api("/api/admin/products")).products;
+
+      panel.innerHTML = "<h1>Inventory</h1>";
+
+      allProducts.forEach(product =>
+        (product.variants || []).forEach(variant => {
+          const card = el("div");
+          card.className = "card";
+
+          card.append(
+            el("h3", product.product_name + " — " + variant.sku),
+            el(
+              "p",
+              "Good stock: " + variant.good_stock +
+              " | Damaged stock: " + variant.damaged_stock
+            )
+          );
+
+          const form = el("form");
+          form.append(el("label", "Movement type"));
+
+          const select = el("select");
+          select.name = "movement_type";
+
+          [
+            ["stock_received", "Receive stock"],
+            ["opening_stock", "Opening stock"],
+            ["mark_damaged", "Mark as damaged"],
+            ["damaged_writeoff", "Write off damaged stock"]
+          ].forEach(([value, label]) => {
+            const option = el("option", label);
+            option.value = value;
+            select.append(option);
+          });
+
+          form.append(
+            select,
+            field("Quantity", "quantity", "1", "number"),
+            field("Note", "reference_note")
+          );
+
+          const button = el("button", "Update stock");
+          button.type = "submit";
+          form.append(button);
+
+          form.onsubmit = async event => {
+            event.preventDefault();
+
+            const formData = new FormData(form);
+
+            try {
+              await api("/api/admin/inventory", {
+                method: "POST",
+                body: JSON.stringify({
+                  variant_id: variant.variant_id,
+                  movement_type: formData.get("movement_type"),
+                  quantity: Number(formData.get("quantity")),
+                  reference_note: formData.get("reference_note")
+                })
+              });
+
+              alert("Stock updated.");
+              page("inventory");
+            } catch (error) {
+              alert(error.message);
+            }
+          };
+
+          card.append(form);
+          panel.append(card);
+        })
+      );
+    }
+
+    if (name === "orders") {
+      const data = await api("/api/admin/orders");
+
+      panel.innerHTML = "<h1>Orders</h1>";
+
+      (data.orders || []).forEach(order => {
+        const card = el("div");
+        card.className = "card";
+
+        card.append(
+          el(
+            "h3",
+            "Order #" + order.order_id +
+            " — LKR " +
+            Number(order.total_lkr).toLocaleString("en-LK")
+          ),
+          el(
+            "p",
+            order.customer_name + " | " + order.phone
+          ),
+          el("p", order.delivery_address),
+          el(
+            "p",
+            "Payment: " + order.payment_method +
+            " / " + order.payment_status +
+            " | Order: " + order.order_status
+          )
+        );
+
+        const status = el("select");
+
+        [
+          "pending",
+          "processing",
+          "completed",
+          "cancelled"
+        ].forEach(value => {
+          const option = el("option", value);
+          option.value = value;
+          option.selected = value === order.order_status;
+          status.append(option);
+        });
+
+        const payment = el("select");
+
+        ["pending", "paid", "failed"].forEach(value => {
+          const option = el("option", value);
+          option.value = value;
+          option.selected = value === order.payment_status;
+          payment.append(option);
+        });
+
+        const button = el("button", "Save order");
+
+        button.onclick = async () => {
+          try {
+            await api("/api/admin/orders/update", {
+              method: "POST",
+              body: JSON.stringify({
+                order_id: order.order_id,
+                order_status: status.value,
+                payment_status: payment.value
+              })
+            });
+
+            alert("Order updated.");
+            page("orders");
+          } catch (error) {
+            alert(error.message);
+          }
+        };
+
+        card.append(
+          el("label", "Order status"),
+          status,
+          el("label", "Payment status"),
+          payment,
+          button
+        );
+
+        panel.append(card);
+      });
+    }
+  } catch (error) {
+    panel.textContent = error.message;
+  }
+}
+
+document.querySelectorAll("[data-page]").forEach(button => {
+  button.onclick = () => page(button.dataset.page);
+});
+
+document.getElementById("logout").onclick = async () => {
+  await fetch("/api/admin/logout", { method: "POST" });
+  location.href = "/admin/login";
+};
+
+page("dashboard");
+</script>
+
+</body>
+</html>`;
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const method = request.method;
+
+    try {
+      if (path === "/api/admin/login" && method === "POST") {
+        return await loginAdmin(request, env);
+      }
+
+      if (path === "/api/admin/logout" && method === "POST") {
+        return new Response(
+          JSON.stringify({ success: true }),
+          {
+            headers: {
+              "Content-Type": "application/json",
+              "Set-Cookie": clearSessionCookie(),
+              ...corsHeaders()
+            }
+          }
+        );
+      }
+
+      if (path === "/api/shop/products" && method === "GET") {
+        const products = await getProducts(env, false);
+
+        return json({
+          products: products.map(product => ({
+            ...product,
+            variants: product.variants.filter(
+              variant => variant.is_active === 1
+            )
+          }))
+        });
+      }
+
+      if (
+        path === "/api/shop/orders/track" &&
+        method === "GET"
+      ) {
+        return await trackCustomerOrder(request, env);
+      }
+
+      if (path === "/api/shop/orders" && method === "POST") {
+        return await createOrder(request, env);
+      }
+
+      if (
+        path === "/admin/login" ||
+        path === "/admin/login/"
+      ) {
+        if (await requireAdmin(request, env)) {
+          return Response.redirect(
+            new URL("/admin", request.url),
+            302
+          );
+        }
+
+        return html(loginPage());
+      }
+
+      if (path === "/admin" || path === "/admin/") {
+        if (!await requireAdmin(request, env)) {
+          return Response.redirect(
+            new URL("/admin/login", request.url),
+            302
+          );
+        }
+
+        return html(adminPage());
+      }
+
+      if (path.startsWith("/api/admin/")) {
+        if (!await requireAdmin(request, env)) {
+          return json({ error: "Please log in again." }, 401);
+        }
+
+        if (
+          path === "/api/admin/dashboard" &&
+          method === "GET"
+        ) {
+          return json(await getDashboard(env));
+        }
+
+        if (
+          path === "/api/admin/products" &&
+          method === "GET"
+        ) {
+          return json({
+            products: await getProducts(env, true)
+          });
+        }
+
+        if (
+          path === "/api/admin/products" &&
+          method === "POST"
+        ) {
+          return await createProduct(request, env);
+        }
+
+        if (
+          path === "/api/admin/products/update" &&
+          method === "POST"
+        ) {
+          return await updateProduct(request, env);
+        }
+
+        if (
+          path === "/api/admin/products/status" &&
+          method === "POST"
+        ) {
+          return await setProductStatus(request, env);
+        }
+
+        if (
+          path === "/api/admin/products/delete" &&
+          method === "POST"
+        ) {
+          return await deleteProduct(request, env);
+        }
+
+        if (
+          path === "/api/admin/variants" &&
+          method === "POST"
+        ) {
+          return await addVariant(request, env);
+        }
+
+        if (
+          path === "/api/admin/variants/status" &&
+          method === "POST"
+        ) {
+          return await setVariantStatus(request, env);
+        }
+
+        if (
+          path === "/api/admin/inventory" &&
+          method === "POST"
+        ) {
+          return await addInventoryMovement(request, env);
+        }
+
+        if (
+          path === "/api/admin/orders" &&
+          method === "GET"
+        ) {
+          return json({ orders: await getOrders(env) });
+        }
+
+        if (
+          path === "/api/admin/orders/update" &&
+          method === "POST"
+        ) {
+          return await updateOrder(request, env);
+        }
+
+        return json({
+          error: "Admin API route not found."
+        }, 404);
+      }
+
+      if (path === "/") {
+        return html(shopPage());
+      }
+
+      if (env.ASSETS) {
+        return env.ASSETS.fetch(request);
+      }
+
+      return new Response("Not found", { status: 404 });
+
+    } catch (error) {
+      return json({
+        error: "Something went wrong. Please try again.",
+        detail: env.ENVIRONMENT === "development"
+          ? String(error)
+          : undefined
+      }, 500);
+    }
+  }
+};
