@@ -1,4 +1,3 @@
-
 const encoder = new TextEncoder();
 
 const MAX_LOGIN_ATTEMPTS = 5;
@@ -7,6 +6,12 @@ const SESSION_DURATION = 8 * 60 * 60 * 1000;
 const MAX_ORDER_ITEMS = 30;
 const MAX_ORDER_QUANTITY = 100;
 const DELIVERY_FEE_LKR = 0;
+const MAX_GALLERY_IMAGES = 4;
+
+const CLOUDINARY_CONFIG = {
+  cloudName: "fyd8lgt8",
+  uploadPreset: "ifo_product_uploads"
+};
 
 const BANK_DETAILS = {
   bank: "Bank of Ceylon",
@@ -122,6 +127,78 @@ function safeNumber(value, min = 0, max = 100000000) {
   return number;
 }
 
+function sanitizeMediaUrl(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
+function normalizeMediaPayload(body) {
+  const rawList = Array.isArray(body.image_urls)
+    ? body.image_urls
+    : (() => {
+        if (!body.gallery_json) return [];
+        try {
+          const parsed = JSON.parse(body.gallery_json);
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      })();
+
+  const images = [];
+  for (const entry of rawList) {
+    const clean = sanitizeMediaUrl(entry);
+    if (clean && !images.includes(clean)) {
+      images.push(clean);
+    }
+    if (images.length >= MAX_GALLERY_IMAGES) break;
+  }
+
+  const primary = sanitizeMediaUrl(body.image_url) || images[0] || "";
+  if (primary && !images.includes(primary)) {
+    images.unshift(primary);
+    if (images.length > MAX_GALLERY_IMAGES) {
+      images.length = MAX_GALLERY_IMAGES;
+    }
+  }
+
+  const videoUrl = sanitizeMediaUrl(body.video_url);
+  return {
+    image_url: primary,
+    gallery_images: images,
+    gallery_json: JSON.stringify(images),
+    video_url: videoUrl
+  };
+}
+
+function parseGallery(rawGallery, fallbackImage) {
+  let images = [];
+  if (typeof rawGallery === "string" && rawGallery.trim()) {
+    try {
+      const parsed = JSON.parse(rawGallery);
+      if (Array.isArray(parsed)) {
+        images = parsed.map(sanitizeMediaUrl).filter(Boolean);
+      }
+    } catch {
+      images = [];
+    }
+  }
+  const cleanFallback = sanitizeMediaUrl(fallbackImage);
+  if (cleanFallback && !images.includes(cleanFallback)) {
+    images.unshift(cleanFallback);
+  }
+  return images.slice(0, MAX_GALLERY_IMAGES);
+}
+
 async function readJSON(request) {
   try {
     return await request.json();
@@ -220,52 +297,97 @@ async function loginAdmin(request, env) {
 }
 
 async function getProducts(env, includeInactive = false) {
-  const result = await env.DB.prepare(`
-    SELECT
-      p.product_id,
-      p.product_name,
-      p.description,
-      p.category,
-      p.brand,
-      p.image_url,
-      p.is_active,
-      p.created_at,
-      v.variant_id,
-      v.sku,
-      v.size,
-      v.colour,
-      v.selling_price_lkr,
-      v.cost_price_lkr,
-      v.is_active AS variant_active,
-      COALESCE((
-        SELECT SUM(m.good_change)
-        FROM inventory_movements m
-        WHERE m.variant_id = v.variant_id
-      ), 0) AS good_stock,
-      COALESCE((
-        SELECT SUM(m.damaged_change)
-        FROM inventory_movements m
-        WHERE m.variant_id = v.variant_id
-      ), 0) AS damaged_stock
-    FROM products p
-    LEFT JOIN product_variants v ON v.product_id = p.product_id
-    ${includeInactive
-      ? ""
-      : "WHERE p.is_active = 1 AND (v.is_active = 1 OR v.variant_id IS NULL)"}
-    ORDER BY p.product_id DESC, v.variant_id
-  `).all();
+  let result;
+  try {
+    result = await env.DB.prepare(`
+      SELECT
+        p.product_id,
+        p.product_name,
+        p.description,
+        p.category,
+        p.brand,
+        p.image_url,
+        p.gallery_json,
+        p.video_url,
+        p.is_active,
+        p.created_at,
+        v.variant_id,
+        v.sku,
+        v.size,
+        v.colour,
+        v.selling_price_lkr,
+        v.cost_price_lkr,
+        v.is_active AS variant_active,
+        COALESCE((
+          SELECT SUM(m.good_change)
+          FROM inventory_movements m
+          WHERE m.variant_id = v.variant_id
+        ), 0) AS good_stock,
+        COALESCE((
+          SELECT SUM(m.damaged_change)
+          FROM inventory_movements m
+          WHERE m.variant_id = v.variant_id
+        ), 0) AS damaged_stock
+      FROM products p
+      LEFT JOIN product_variants v ON v.product_id = p.product_id
+      ${includeInactive
+        ? ""
+        : "WHERE p.is_active = 1 AND (v.is_active = 1 OR v.variant_id IS NULL)"}
+      ORDER BY p.product_id DESC, v.variant_id
+    `).all();
+  } catch {
+    result = await env.DB.prepare(`
+      SELECT
+        p.product_id,
+        p.product_name,
+        p.description,
+        p.category,
+        p.brand,
+        p.image_url,
+        NULL AS gallery_json,
+        NULL AS video_url,
+        p.is_active,
+        p.created_at,
+        v.variant_id,
+        v.sku,
+        v.size,
+        v.colour,
+        v.selling_price_lkr,
+        v.cost_price_lkr,
+        v.is_active AS variant_active,
+        COALESCE((
+          SELECT SUM(m.good_change)
+          FROM inventory_movements m
+          WHERE m.variant_id = v.variant_id
+        ), 0) AS good_stock,
+        COALESCE((
+          SELECT SUM(m.damaged_change)
+          FROM inventory_movements m
+          WHERE m.variant_id = v.variant_id
+        ), 0) AS damaged_stock
+      FROM products p
+      LEFT JOIN product_variants v ON v.product_id = p.product_id
+      ${includeInactive
+        ? ""
+        : "WHERE p.is_active = 1 AND (v.is_active = 1 OR v.variant_id IS NULL)"}
+      ORDER BY p.product_id DESC, v.variant_id
+    `).all();
+  }
 
   const grouped = new Map();
 
   for (const row of result.results || []) {
     if (!grouped.has(row.product_id)) {
+      const imageUrls = parseGallery(row.gallery_json, row.image_url);
       grouped.set(row.product_id, {
         product_id: row.product_id,
         product_name: row.product_name,
         description: row.description,
         category: row.category,
         brand: row.brand,
-        image_url: row.image_url,
+        image_url: imageUrls[0] || row.image_url || "",
+        image_urls: imageUrls,
+        video_url: sanitizeMediaUrl(row.video_url),
         is_active: row.is_active,
         created_at: row.created_at,
         variants: []
@@ -368,17 +490,36 @@ async function createProduct(request, env) {
     });
   }
 
-  const inserted = await env.DB.prepare(`
-    INSERT INTO products
-    (product_name, description, category, brand, image_url)
-    VALUES (?, ?, ?, ?, ?)
-  `).bind(
-    String(body.product_name).trim(),
-    body.description || "",
-    body.category,
-    body.brand || "",
-    body.image_url || ""
-  ).run();
+  const media = normalizeMediaPayload(body);
+
+  let inserted;
+  try {
+    inserted = await env.DB.prepare(`
+      INSERT INTO products
+      (product_name, description, category, brand, image_url, gallery_json, video_url)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      String(body.product_name).trim(),
+      body.description || "",
+      body.category,
+      body.brand || "",
+      media.image_url,
+      media.gallery_json,
+      media.video_url
+    ).run();
+  } catch {
+    inserted = await env.DB.prepare(`
+      INSERT INTO products
+      (product_name, description, category, brand, image_url)
+      VALUES (?, ?, ?, ?, ?)
+    `).bind(
+      String(body.product_name).trim(),
+      body.description || "",
+      body.category,
+      body.brand || "",
+      media.image_url
+    ).run();
+  }
 
   const productId = inserted.meta.last_row_id;
 
@@ -405,7 +546,6 @@ async function createProduct(request, env) {
 
   return json({ success: true, product_id: productId });
 }
-
 async function updateProduct(request, env) {
   const body = await readJSON(request);
 
@@ -418,18 +558,38 @@ async function updateProduct(request, env) {
     return json({ error: "Invalid product details." }, 400);
   }
 
-  await env.DB.prepare(`
-    UPDATE products
-    SET product_name = ?, description = ?, category = ?, brand = ?, image_url = ?
-    WHERE product_id = ?
-  `).bind(
-    body.product_name,
-    body.description || "",
-    body.category,
-    body.brand || "",
-    body.image_url || "",
-    body.product_id
-  ).run();
+  const media = normalizeMediaPayload(body);
+
+  try {
+    await env.DB.prepare(`
+      UPDATE products
+      SET product_name = ?, description = ?, category = ?, brand = ?,
+          image_url = ?, gallery_json = ?, video_url = ?
+      WHERE product_id = ?
+    `).bind(
+      body.product_name,
+      body.description || "",
+      body.category,
+      body.brand || "",
+      media.image_url,
+      media.gallery_json,
+      media.video_url,
+      body.product_id
+    ).run();
+  } catch {
+    await env.DB.prepare(`
+      UPDATE products
+      SET product_name = ?, description = ?, category = ?, brand = ?, image_url = ?
+      WHERE product_id = ?
+    `).bind(
+      body.product_name,
+      body.description || "",
+      body.category,
+      body.brand || "",
+      media.image_url,
+      body.product_id
+    ).run();
+  }
 
   return json({ success: true });
 }
@@ -444,6 +604,53 @@ async function setProductStatus(request, env) {
   await env.DB.prepare(
     "UPDATE products SET is_active = ? WHERE product_id = ?"
   ).bind(body.is_active ? 1 : 0, body.product_id).run();
+
+  return json({ success: true });
+}
+
+async function deleteProduct(request, env) {
+  const body = await readJSON(request);
+  const productId = safeNumber(body?.product_id, 1);
+
+  if (!productId) {
+    return json({ error: "Invalid product." }, 400);
+  }
+
+  const existing = await env.DB.prepare(
+    "SELECT product_id FROM products WHERE product_id = ?"
+  ).bind(productId).first();
+
+  if (!existing) {
+    return json({ error: "Product not found." }, 404);
+  }
+
+  const linkedOrders = await env.DB.prepare(`
+    SELECT COUNT(*) AS count
+    FROM order_items oi
+    JOIN product_variants pv ON pv.variant_id = oi.variant_id
+    WHERE pv.product_id = ?
+  `).bind(productId).first();
+
+  if ((linkedOrders?.count || 0) > 0) {
+    return json({
+      error: "This product is linked to existing orders and cannot be permanently deleted. Deactivate it instead."
+    }, 409);
+  }
+
+  await env.DB.batch([
+    env.DB.prepare(`
+      DELETE FROM inventory_movements
+      WHERE variant_id IN (
+        SELECT variant_id FROM product_variants WHERE product_id = ?
+      )
+    `).bind(productId),
+    env.DB.prepare(
+      "DELETE FROM product_variants WHERE product_id = ?"
+    ).bind(productId),
+    env.DB.prepare(
+      "DELETE FROM products WHERE product_id = ?"
+    ).bind(productId)
+  ]);
 
   return json({ success: true });
 }
@@ -585,7 +792,6 @@ async function addInventoryMovement(request, env) {
 
   return json({ success: true });
 }
-
 async function getOrders(env) {
   const result = await env.DB.prepare(`
     SELECT * FROM orders ORDER BY order_id DESC
@@ -837,7 +1043,6 @@ async function createOrder(request, env) {
   });
 }
 
-// CUSTOMER ORDER TRACKING
 async function trackCustomerOrder(request, env) {
   const url = new URL(request.url);
   const orderId = safeNumber(url.searchParams.get("order_id"), 1);
@@ -849,7 +1054,6 @@ async function trackCustomerOrder(request, env) {
     }, 400);
   }
 
-  // Both the order number and phone number must match.
   const order = await env.DB.prepare(`
     SELECT *
     FROM orders
@@ -857,7 +1061,6 @@ async function trackCustomerOrder(request, env) {
     LIMIT 1
   `).bind(orderId, phone).first();
 
-  // Use the same message for a missing order and a mismatched phone.
   if (!order) {
     return json({
       error: "We couldn't find an order matching those details. Check your order number and phone number."
@@ -903,13 +1106,13 @@ async function trackCustomerOrder(request, env) {
     }
   });
 }
-
 const styles = `
 :root{
   --ivory:#faf8f2;
   --beige:#e8dfd0;
   --black:#171717;
   --muted:#777;
+  --danger:#a61b1b;
 }
 *{box-sizing:border-box}
 body{
@@ -954,6 +1157,11 @@ button,.button{
   padding:12px 18px;
   cursor:pointer;
   border-radius:3px;
+  margin-right:8px;
+  margin-top:6px;
+}
+button.danger{
+  background:var(--danger);
 }
 button:hover{opacity:.85}
 button:disabled{
@@ -978,14 +1186,65 @@ label{font-size:14px}
 }
 .grid{
   display:grid;
-  grid-template-columns:repeat(auto-fit,minmax(220px,1fr));
+  grid-template-columns:repeat(auto-fit,minmax(240px,1fr));
   gap:20px;
 }
-.product img{
+.product .hero-media{
   width:100%;
   height:250px;
   object-fit:cover;
   background:var(--beige);
+  border-radius:3px;
+}
+.gallery-thumbs{
+  display:flex;
+  gap:6px;
+  margin-top:8px;
+  flex-wrap:wrap;
+}
+.gallery-thumbs img{
+  width:52px;
+  height:52px;
+  object-fit:cover;
+  border-radius:3px;
+  border:2px solid transparent;
+  cursor:pointer;
+}
+.gallery-thumbs img.active{
+  border-color:var(--black);
+}
+.product video{
+  width:100%;
+  max-height:220px;
+  margin-top:10px;
+  border-radius:3px;
+  background:#000;
+}
+.preview-row{
+  display:flex;
+  gap:10px;
+  flex-wrap:wrap;
+  margin:8px 0 14px;
+}
+.preview-item{
+  position:relative;
+  width:84px;
+}
+.preview-item img{
+  width:84px;
+  height:84px;
+  object-fit:cover;
+  border-radius:4px;
+  border:1px solid #ddd;
+}
+.preview-item button{
+  position:absolute;
+  top:-6px;
+  right:-6px;
+  padding:2px 6px;
+  margin:0;
+  font-size:11px;
+  background:var(--danger);
 }
 .product h3{margin-bottom:5px}
 .muted{color:var(--muted)}
@@ -1195,18 +1454,51 @@ async function loadProducts() {
     grid.innerHTML = "";
 
     products.forEach(product => {
+      const gallery = Array.isArray(product.image_urls) && product.image_urls.length
+        ? product.image_urls
+        : (product.image_url ? [product.image_url] : []);
+
       (product.variants || []).forEach(variant => {
         if (variant.is_active !== 1) return;
 
         const card = document.createElement("div");
         card.className = "card product";
 
-        if (product.image_url) {
-          const img = document.createElement("img");
-          img.src = product.image_url;
-          img.alt = product.product_name;
-          img.loading = "lazy";
-          card.append(img);
+        let mainImg = null;
+        if (gallery.length) {
+                  mainImg = document.createElement("img");
+          mainImg.className = "hero-media";
+          mainImg.src = gallery[0];
+          mainImg.alt = product.product_name;
+          mainImg.loading = "lazy";
+          card.append(mainImg);
+
+          if (gallery.length > 1) {
+            const thumbs = document.createElement("div");
+            thumbs.className = "gallery-thumbs";
+            gallery.forEach((url, idx) => {
+              const thumb = document.createElement("img");
+              thumb.src = url;
+              thumb.alt = product.product_name + " photo " + (idx + 1);
+              thumb.loading = "lazy";
+              if (idx === 0) thumb.classList.add("active");
+              thumb.onclick = () => {
+                mainImg.src = url;
+                thumbs.querySelectorAll("img").forEach(i => i.classList.remove("active"));
+                thumb.classList.add("active");
+              };
+              thumbs.append(thumb);
+            });
+            card.append(thumbs);
+          }
+        }
+
+        if (product.video_url) {
+          const video = document.createElement("video");
+          video.src = product.video_url;
+          video.controls = true;
+          video.preload = "metadata";
+          card.append(video);
         }
 
         const title = document.createElement("h3");
@@ -1553,7 +1845,7 @@ loadProducts().then(renderCart);
 
 function loginPage() {
   return `<!DOCTYPE html>
-<html>
+  <html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1661,6 +1953,28 @@ ${styles}
 const panel = document.getElementById("panel");
 let allProducts = [];
 
+const CLOUDINARY = {
+  cloudName: "${CLOUDINARY_CONFIG.cloudName}",
+  uploadPreset: "${CLOUDINARY_CONFIG.uploadPreset}"
+};
+
+async function uploadToCloudinary(file, resourceType = "image") {
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("upload_preset", CLOUDINARY.uploadPreset);
+
+  const response = await fetch(
+    "https://api.cloudinary.com/v1_1/" + CLOUDINARY.cloudName + "/" + resourceType + "/upload",
+    { method: "POST", body: formData }
+  );
+
+  const data = await response.json();
+  if (!response.ok || !data.secure_url) {
+    throw new Error(data.error?.message || "Cloudinary upload failed.");
+  }
+  return data.secure_url;
+}
+
 async function api(url, options = {}) {
   const response = await fetch(url, {
     ...options,
@@ -1696,6 +2010,127 @@ function field(label, name, value = "", type = "text") {
 
   wrap.append(input);
   return wrap;
+}
+
+function buildMediaUploader(initialImages = [], initialVideo = "") {
+  const state = {
+    images: [...initialImages].slice(0, 4),
+    videoUrl: initialVideo || ""
+  };
+
+  const wrap = el("div");
+  wrap.className = "card";
+  wrap.append(el("h3", "Photos & Video (Cloudinary)"));
+
+  const photoLabel = el("label", "Upload product photos (up to 4)");
+  const photoInput = el("input");
+  photoInput.type = "file";
+  photoInput.accept = "image/*";
+  photoInput.multiple = true;
+
+  const previewRow = el("div");
+  previewRow.className = "preview-row";
+
+  const statusText = el("p", "");
+  statusText.className = "small muted";
+
+  function renderPreviews() {
+    previewRow.innerHTML = "";
+    state.images.forEach((url, idx) => {
+      const item = el("div");
+      item.className = "preview-item";
+
+      const img = el("img");
+      img.src = url;
+      img.alt = "Preview " + (idx + 1);
+
+      const removeBtn = el("button", "×");
+      removeBtn.type = "button";
+      removeBtn.onclick = () => {
+        state.images.splice(idx, 1);
+        renderPreviews();
+      };
+
+      item.append(img, removeBtn);
+      previewRow.append(item);
+    });
+  }
+
+  photoInput.onchange = async () => {
+    const files = Array.from(photoInput.files || []);
+    if (!files.length) return;
+
+    const remaining = 4 - state.images.length;
+    if (remaining <= 0) {
+      alert("Maximum 4 photos per product.");
+      photoInput.value = "";
+      return;
+    }
+
+    const batch = files.slice(0, remaining);
+    statusText.textContent = "Uploading photos...";
+    try {
+      for (const file of batch) {
+        const url = await uploadToCloudinary(file, "image");
+        state.images.push(url);
+      }
+      renderPreviews();
+      statusText.textContent = "Photos uploaded.";
+    } catch (err) {
+      statusText.textContent = err.message;
+      alert(err.message);
+    } finally {
+      photoInput.value = "";
+    }
+  };
+
+  const videoLabel = el("label", "Upload product video (optional)");
+  const videoInput = el("input");
+  videoInput.type = "file";
+  videoInput.accept = "video/*";
+
+  const videoUrlField = field("Video URL", "video_url", state.videoUrl);
+  const videoUrlInput = videoUrlField.querySelector("input");
+  videoUrlInput.onchange = () => {
+    state.videoUrl = videoUrlInput.value.trim();
+  };
+
+  videoInput.onchange = async () => {
+    const file = (videoInput.files || [])[0];
+    if (!file) return;
+    statusText.textContent = "Uploading video...";
+    try {
+      const url = await uploadToCloudinary(file, "video");
+      state.videoUrl = url;
+      videoUrlInput.value = url;
+      statusText.textContent = "Video uploaded.";
+    } catch (err) {
+      statusText.textContent = err.message;
+      alert(err.message);
+    } finally {
+      videoInput.value = "";
+    }
+  };
+
+  renderPreviews();
+  wrap.append(
+    photoLabel,
+    photoInput,
+    previewRow,
+    videoLabel,
+    videoInput,
+    videoUrlField,
+    statusText
+  );
+
+  return {
+    element: wrap,
+    getMedia: () => ({
+      image_url: state.images[0] || "",
+      image_urls: [...state.images],
+      video_url: videoUrlInput.value.trim() || state.videoUrl || ""
+    })
+  };
 }
 
 async function page(name) {
@@ -1745,7 +2180,7 @@ async function page(name) {
         "Product name",
         "Category",
         "Brand",
-        "Image URL",
+        "Image URL (optional)",
         "Description"
       ].forEach((label, index) => {
         form.append(field(
@@ -1759,6 +2194,9 @@ async function page(name) {
           ][index]
         ));
       });
+
+      const uploader = buildMediaUploader([], "");
+      form.append(uploader.element);
 
       form.append(el("h3", "First variant"));
 
@@ -1790,6 +2228,11 @@ async function page(name) {
 
         const formData = new FormData(form);
         const body = Object.fromEntries(formData.entries());
+        const media = uploader.getMedia();
+
+        body.image_urls = media.image_urls;
+        body.image_url = media.image_url || body.image_url || "";
+        body.video_url = media.video_url || body.video_url || "";
 
         body.variants = [{
           sku: body.sku,
@@ -1831,6 +2274,31 @@ async function page(name) {
           el("p", product.description || "")
         );
 
+        const productImages = Array.isArray(product.image_urls) && product.image_urls.length
+          ? product.image_urls
+          : (product.image_url ? [product.image_url] : []);
+
+        if (productImages.length) {
+          const previewRow = el("div");
+          previewRow.className = "preview-row";
+          productImages.forEach((url, idx) => {
+            const item = el("div");
+            item.className = "preview-item";
+            const img = el("img");
+            img.src = url;
+            img.alt = product.product_name + " " + (idx + 1);
+            item.append(img);
+            previewRow.append(item);
+          });
+          card.append(previewRow);
+        }
+
+        if (product.video_url) {
+          const vidNote = el("p", "Video: " + product.video_url);
+          vidNote.className = "small muted";
+          card.append(vidNote);
+        }
+
         const edit = el("button", "Edit details");
 
         edit.onclick = async () => {
@@ -1853,16 +2321,34 @@ async function page(name) {
           if (brand === null) return;
 
           const image = prompt(
-            "Image URL",
+            "Primary Image URL",
             product.image_url || ""
           );
           if (image === null) return;
+
+          const galleryInput = prompt(
+            "Gallery Image URLs (comma-separated, up to 4)",
+            productImages.join(", ")
+          );
+          if (galleryInput === null) return;
+
+          const videoUrl = prompt(
+            "Video URL (optional)",
+            product.video_url || ""
+          );
+          if (videoUrl === null) return;
 
           const description = prompt(
             "Description",
             product.description || ""
           );
           if (description === null) return;
+
+          const imageUrls = galleryInput
+            .split(",")
+            .map(s => s.trim())
+            .filter(Boolean)
+            .slice(0, 4);
 
           try {
             await api("/api/admin/products/update", {
@@ -1872,7 +2358,9 @@ async function page(name) {
                 product_name: name,
                 category,
                 brand,
-                image_url: image,
+                image_url: image || imageUrls[0] || "",
+                image_urls: imageUrls,
+                video_url: videoUrl.trim(),
                 description
               })
             });
@@ -1906,375 +2394,5 @@ async function page(name) {
           }
         };
 
-        card.append(edit, status);
-
-        (product.variants || []).forEach(variant => {
-          card.append(el(
-            "p",
-            variant.sku +
-            " | " + (variant.size || "") +
-            " | " + (variant.colour || "") +
-            " | LKR " + variant.selling_price_lkr +
-            " | Good: " + variant.good_stock +
-            " | Damaged: " + variant.damaged_stock
-          ));
-        });
-
-        panel.append(card);
-      });
-    }
-
-    if (name === "inventory") {
-      allProducts = (await api("/api/admin/products")).products;
-
-      panel.innerHTML = "<h1>Inventory</h1>";
-
-      allProducts.forEach(product =>
-        (product.variants || []).forEach(variant => {
-          const card = el("div");
-          card.className = "card";
-
-          card.append(
-            el("h3", product.product_name + " — " + variant.sku),
-            el(
-              "p",
-              "Good stock: " + variant.good_stock +
-              " | Damaged stock: " + variant.damaged_stock
-            )
-          );
-
-          const form = el("form");
-          form.append(el("label", "Movement type"));
-
-          const select = el("select");
-          select.name = "movement_type";
-
-          [
-            ["stock_received", "Receive stock"],
-            ["opening_stock", "Opening stock"],
-            ["mark_damaged", "Mark as damaged"],
-            ["damaged_writeoff", "Write off damaged stock"]
-          ].forEach(([value, label]) => {
-            const option = el("option", label);
-            option.value = value;
-            select.append(option);
-          });
-
-          form.append(
-            select,
-            field("Quantity", "quantity", "1", "number"),
-            field("Note", "reference_note")
-          );
-
-          const button = el("button", "Update stock");
-          button.type = "submit";
-          form.append(button);
-
-          form.onsubmit = async event => {
-            event.preventDefault();
-
-            const formData = new FormData(form);
-
-            try {
-              await api("/api/admin/inventory", {
-                method: "POST",
-                body: JSON.stringify({
-                  variant_id: variant.variant_id,
-                  movement_type: formData.get("movement_type"),
-                  quantity: Number(formData.get("quantity")),
-                  reference_note: formData.get("reference_note")
-                })
-              });
-
-              alert("Stock updated.");
-              page("inventory");
-            } catch (error) {
-              alert(error.message);
-            }
-          };
-
-          card.append(form);
-          panel.append(card);
-        })
-      );
-    }
-
-    if (name === "orders") {
-      const data = await api("/api/admin/orders");
-
-      panel.innerHTML = "<h1>Orders</h1>";
-
-      (data.orders || []).forEach(order => {
-        const card = el("div");
-        card.className = "card";
-
-        card.append(
-          el(
-            "h3",
-            "Order #" + order.order_id +
-            " — LKR " +
-            Number(order.total_lkr).toLocaleString("en-LK")
-          ),
-          el(
-            "p",
-            order.customer_name + " | " + order.phone
-          ),
-          el("p", order.delivery_address),
-          el(
-            "p",
-            "Payment: " + order.payment_method +
-            " / " + order.payment_status +
-            " | Order: " + order.order_status
-          )
-        );
-
-        const status = el("select");
-
-        [
-          "pending",
-          "processing",
-          "completed",
-          "cancelled"
-        ].forEach(value => {
-          const option = el("option", value);
-          option.value = value;
-          option.selected = value === order.order_status;
-          status.append(option);
-        });
-
-        const payment = el("select");
-
-        ["pending", "paid", "failed"].forEach(value => {
-          const option = el("option", value);
-          option.value = value;
-          option.selected = value === order.payment_status;
-          payment.append(option);
-        });
-
-        const button = el("button", "Save order");
-
-        button.onclick = async () => {
-          try {
-            await api("/api/admin/orders/update", {
-              method: "POST",
-              body: JSON.stringify({
-                order_id: order.order_id,
-                order_status: status.value,
-                payment_status: payment.value
-              })
-            });
-
-            alert("Order updated.");
-            page("orders");
-          } catch (error) {
-            alert(error.message);
-          }
-        };
-
-        card.append(
-          el("label", "Order status"),
-          status,
-          el("label", "Payment status"),
-          payment,
-          button
-        );
-
-        panel.append(card);
-      });
-    }
-  } catch (error) {
-    panel.textContent = error.message;
-  }
-}
-
-document.querySelectorAll("[data-page]").forEach(button => {
-  button.onclick = () => page(button.dataset.page);
-});
-
-document.getElementById("logout").onclick = async () => {
-  await fetch("/api/admin/logout", { method: "POST" });
-  location.href = "/admin/login";
-};
-
-page("dashboard");
-</script>
-
-</body>
-</html>`;
-}
-
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    const path = url.pathname;
-    const method = request.method;
-
-    try {
-      if (path === "/api/admin/login" && method === "POST") {
-        return await loginAdmin(request, env);
-      }
-
-      if (path === "/api/admin/logout" && method === "POST") {
-        return new Response(
-          JSON.stringify({ success: true }),
-          {
-            headers: {
-              "Content-Type": "application/json",
-              "Set-Cookie": clearSessionCookie(),
-              ...corsHeaders()
-            }
-          }
-        );
-      }
-
-      if (path === "/api/shop/products" && method === "GET") {
-        const products = await getProducts(env, false);
-
-        return json({
-          products: products.map(product => ({
-            ...product,
-            variants: product.variants.filter(
-              variant => variant.is_active === 1
-            )
-          }))
-        });
-      }
-
-      if (
-        path === "/api/shop/orders/track" &&
-        method === "GET"
-      ) {
-        return await trackCustomerOrder(request, env);
-      }
-
-      if (path === "/api/shop/orders" && method === "POST") {
-        return await createOrder(request, env);
-      }
-
-      if (
-        path === "/admin/login" ||
-        path === "/admin/login/"
-      ) {
-        if (await requireAdmin(request, env)) {
-          return Response.redirect(
-            new URL("/admin", request.url),
-            302
-          );
-        }
-
-        return html(loginPage());
-      }
-
-      if (path === "/admin" || path === "/admin/") {
-        if (!await requireAdmin(request, env)) {
-          return Response.redirect(
-            new URL("/admin/login", request.url),
-            302
-          );
-        }
-
-        return html(adminPage());
-      }
-
-      if (path.startsWith("/api/admin/")) {
-        if (!await requireAdmin(request, env)) {
-          return json({ error: "Please log in again." }, 401);
-        }
-
-        if (
-          path === "/api/admin/dashboard" &&
-          method === "GET"
-        ) {
-          return json(await getDashboard(env));
-        }
-
-        if (
-          path === "/api/admin/products" &&
-          method === "GET"
-        ) {
-          return json({
-            products: await getProducts(env, true)
-          });
-        }
-
-        if (
-          path === "/api/admin/products" &&
-          method === "POST"
-        ) {
-          return await createProduct(request, env);
-        }
-
-        if (
-          path === "/api/admin/products/update" &&
-          method === "POST"
-        ) {
-          return await updateProduct(request, env);
-        }
-
-        if (
-          path === "/api/admin/products/status" &&
-          method === "POST"
-        ) {
-          return await setProductStatus(request, env);
-        }
-
-        if (
-          path === "/api/admin/variants" &&
-          method === "POST"
-        ) {
-          return await addVariant(request, env);
-        }
-
-        if (
-          path === "/api/admin/variants/status" &&
-          method === "POST"
-        ) {
-          return await setVariantStatus(request, env);
-        }
-
-        if (
-          path === "/api/admin/inventory" &&
-          method === "POST"
-        ) {
-          return await addInventoryMovement(request, env);
-        }
-
-        if (
-          path === "/api/admin/orders" &&
-          method === "GET"
-        ) {
-          return json({ orders: await getOrders(env) });
-        }
-
-        if (
-          path === "/api/admin/orders/update" &&
-          method === "POST"
-        ) {
-          return await updateOrder(request, env);
-        }
-
-        return json({
-          error: "Admin API route not found."
-        }, 404);
-      }
-
-      if (path === "/") {
-        return html(shopPage());
-      }
-
-      if (env.ASSETS) {
-        return env.ASSETS.fetch(request);
-      }
-
-      return new Response("Not found", { status: 404 });
-
-    } catch (error) {
-      return json({
-        error: "Something went wrong. Please try again.",
-        detail: env.ENVIRONMENT === "development"
-          ? String(error)
-          : undefined
-      }, 500);
-    }
-  }
-};
+        const del = el("button", "Delete product");
+        del.className = "danger";
