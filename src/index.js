@@ -2507,7 +2507,13 @@ async function page(name) {
           payment.append(option);
         });
 
-       const deleteButton = el("button", "Delete order");
+       const button = el("button", "Save order");
+
+button.onclick = async () => {
+  // Your existing Save Order code
+};
+
+const deleteButton = el("button", "Delete order");
 deleteButton.className = "danger";
 
 deleteButton.onclick = async () => {
@@ -2533,15 +2539,14 @@ deleteButton.onclick = async () => {
   }
 };
 
-        card.append(
-          el("label", "Order status"),
-          status,
-          el("label", "Payment status"),
-          payment,
-          button,
-          deleteButton
-        );
-
+card.append(
+  el("label", "Order status"),
+  status,
+  el("label", "Payment status"),
+  payment,
+  button,
+  deleteButton
+);
         panel.append(card);
       });
     }
