@@ -2507,32 +2507,39 @@ async function page(name) {
           payment.append(option);
         });
 
-        const button = el("button", "Save order");
+       const deleteButton = el("button", "Delete order");
+deleteButton.className = "danger";
 
-        button.onclick = async () => {
-          try {
-            await api("/api/admin/orders/update", {
-              method: "POST",
-              body: JSON.stringify({
-                order_id: order.order_id,
-                order_status: status.value,
-                payment_status: payment.value
-              })
-            });
+deleteButton.onclick = async () => {
+  const confirmed = confirm(
+    "Are you sure you want to permanently delete Order #" +
+    order.order_id + "?"
+  );
 
-            alert("Order updated.");
-            page("orders");
-          } catch (error) {
-            alert(error.message);
-          }
-        };
+  if (!confirmed) return;
+
+  try {
+    await api("/api/admin/orders/delete", {
+      method: "POST",
+      body: JSON.stringify({
+        order_id: order.order_id
+      })
+    });
+
+    alert("Order deleted successfully.");
+    page("orders");
+  } catch (error) {
+    alert(error.message);
+  }
+};
 
         card.append(
           el("label", "Order status"),
           status,
           el("label", "Payment status"),
           payment,
-          button
+          button,
+          deleteButton
         );
 
         panel.append(card);
