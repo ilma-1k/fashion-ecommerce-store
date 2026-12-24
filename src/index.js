@@ -10,7 +10,8 @@ const MAX_GALLERY_IMAGES = 4;
 
 const CLOUDINARY_CONFIG = {
   cloudName: "fyd8lgt8",
-  uploadPreset: "ifo_product_uploads"
+  uploadPreset: "ifo_product_uploads",
+  receiptUploadPreset: "ifo_payment_receipts"
 };
 
 const BANK_DETAILS = {
@@ -857,6 +858,33 @@ async function createOrder(request, env) {
   ) {
     return json({ error: "Select a valid payment method." }, 400);
   }
+  let paymentReceiptUrl = null;
+
+if (body.payment_method === "bank_transfer") {
+  try {
+    const receiptUrl = new URL(body.payment_receipt_url || "");
+
+    if (
+      receiptUrl.protocol !== "https:" ||
+      receiptUrl.hostname !== "res.cloudinary.com" ||
+      !receiptUrl.pathname.startsWith(
+        `/${CLOUDINARY_CONFIG.cloudName}/`
+      )
+    ) {
+      throw new Error("Invalid receipt URL.");
+    }
+
+    paymentReceiptUrl = receiptUrl.toString();
+  } catch {
+    return json({
+      error: "A valid bank transfer receipt is required."
+    }, 400);
+  }
+} else if (body.payment_receipt_url) {
+  return json({
+    error: "A receipt should only be submitted for bank transfer."
+  }, 400);
+}
 
   const quantities = new Map();
 
@@ -933,19 +961,21 @@ async function createOrder(request, env) {
   const total = subtotal + DELIVERY_FEE_LKR;
 
   const insertOrder = await env.DB.prepare(`
-    INSERT INTO orders
-    (customer_name, phone, delivery_address, payment_method,
-     payment_status, order_status, subtotal_lkr, delivery_fee_lkr, total_lkr)
-    VALUES (?, ?, ?, ?, 'pending', 'pending', ?, ?, ?)
-  `).bind(
-    String(body.customer_name).trim(),
-    String(body.phone).trim(),
-    String(body.delivery_address).trim(),
-    body.payment_method,
-    subtotal,
-    DELIVERY_FEE_LKR,
-    total
-  ).run();
+  INSERT INTO orders
+  (customer_name, phone, delivery_address, payment_method,
+   payment_status, order_status, subtotal_lkr, delivery_fee_lkr,
+   total_lkr, payment_receipt_url)
+  VALUES (?, ?, ?, ?, 'pending', 'pending', ?, ?, ?, ?)
+`).bind(
+  String(body.customer_name).trim(),
+  String(body.phone).trim(),
+  String(body.delivery_address).trim(),
+  body.payment_method,
+  subtotal,
+  DELIVERY_FEE_LKR,
+  total,
+  paymentReceiptUrl
+).run();
 
   const orderId = insertOrder.meta.last_row_id;
   const statements = [];
@@ -1319,7 +1349,23 @@ function shopPage() {
           Your bank transfer will be checked manually.
           Your order remains pending until payment is verified.
         </p>
-      </div>
+        </div> 
+        
+      <div id="receiptUploadSection" style="display:none; margin:15px 0;">
+      <label for="paymentReceipt">
+      Upload Bank Transfer Receipt
+      </label>
+      
+  <input
+    type="file"
+    id="paymentReceipt"
+    accept=".jpg,.jpeg,.png,.pdf"
+  >
+
+  <p class="small muted">
+    Accepted formats: JPG, PNG and PDF. Maximum size: 5 MB.
+  </p>
+</div>
 
       <button type="submit">Place Order</button>
     </form>
@@ -1711,6 +1757,35 @@ document.getElementById("trackForm").onsubmit = async event => {
   }
 };
 
+const paymentRadios = document.querySelectorAll(
+  'input[name="payment_method"]'
+);
+
+function updateReceiptVisibility() {
+  const selected = document.querySelector(
+    'input[name="payment_method"]:checked'
+  );
+
+  const section = document.getElementById("receiptUploadSection");
+  const input = document.getElementById("paymentReceipt");
+
+  const isBankTransfer =
+    selected && selected.value === "bank_transfer";
+
+  section.style.display = isBankTransfer ? "block" : "none";
+  input.required = isBankTransfer;
+
+  if (!isBankTransfer) {
+    input.value = "";
+  }
+}
+
+paymentRadios.forEach(radio => {
+  radio.addEventListener("change", updateReceiptVisibility);
+});
+
+updateReceiptVisibility();
+
 document.getElementById("checkoutForm").onsubmit = async event => {
   event.preventDefault();
 
@@ -1722,24 +1797,74 @@ document.getElementById("checkoutForm").onsubmit = async event => {
 
   const form = event.target;
   const formData = new FormData(form);
+  const paymentMethod = formData.get("payment_method");
+  const message = document.getElementById("checkoutMessage");
+  const receiptInput = document.getElementById("paymentReceipt");
 
   const body = {
     customer_name: formData.get("customer_name"),
     phone: formData.get("phone"),
     delivery_address: formData.get("delivery_address"),
-    payment_method: formData.get("payment_method"),
-    items: Object.entries(cart).map(
-      ([variant_id, quantity]) => ({
-        variant_id: Number(variant_id),
-        quantity: Number(quantity)
-      })
-    )
+    payment_method: paymentMethod,
+    items: Object.entries(cart).map(([variant_id, quantity]) => ({
+      variant_id: Number(variant_id),
+      quantity: Number(quantity)
+    }))
   };
 
-  const message = document.getElementById("checkoutMessage");
-  message.textContent = "Placing your order...";
-
   try {
+    if (paymentMethod === "bank_transfer") {
+      const file = receiptInput.files[0];
+
+      if (!file) {
+        throw new Error("Please upload your bank transfer receipt.");
+      }
+
+      const allowedTypes = [
+        "image/jpeg",
+        "image/png",
+        "application/pdf"
+      ];
+
+      if (!allowedTypes.includes(file.type)) {
+        throw new Error("Please upload a JPG, PNG or PDF file.");
+      }
+
+      if (file.size > 5 * 1024 * 1024) {
+        throw new Error("Receipt file must be 5 MB or smaller.");
+      }
+
+      message.textContent = "Uploading your payment receipt...";
+
+      const uploadData = new FormData();
+      uploadData.append("file", file);
+      uploadData.append(
+        "upload_preset",
+        "${CLOUDINARY_CONFIG.receiptUploadPreset}"
+      );
+
+      const uploadResponse = await fetch(
+        "https://api.cloudinary.com/v1_1/${CLOUDINARY_CONFIG.cloudName}/auto/upload",
+        {
+          method: "POST",
+          body: uploadData
+        }
+      );
+
+      const uploadResult = await uploadResponse.json();
+
+      if (!uploadResponse.ok || !uploadResult.secure_url) {
+        throw new Error(
+          uploadResult.error?.message ||
+          "Receipt upload failed. Please try again."
+        );
+      }
+
+      body.payment_receipt_url = uploadResult.secure_url;
+    }
+
+    message.textContent = "Placing your order...";
+
     const response = await fetch("/api/shop/orders", {
       method: "POST",
       headers: {
@@ -1764,6 +1889,7 @@ document.getElementById("checkoutForm").onsubmit = async event => {
     cart = {};
     save();
     form.reset();
+    updateReceiptVisibility();
 
     document.querySelector(
       'input[name="order_id"]'
@@ -1779,6 +1905,7 @@ document.getElementById("checkoutForm").onsubmit = async event => {
 
     document.getElementById("trackMessage").textContent =
       "Your order number and phone number have been filled in. Click Find My Order to view your order details.";
+
   } catch (error) {
     message.textContent = error.message;
   }
@@ -2483,6 +2610,20 @@ async function page(name) {
             " | Order: " + order.order_status
           )
         );
+        if (
+  order.payment_method === "bank_transfer" &&
+  order.payment_receipt_url
+) {
+  const receiptLink = el("a", "View Payment Receipt");
+
+  receiptLink.href = order.payment_receipt_url;
+  receiptLink.target = "_blank";
+  receiptLink.rel = "noopener noreferrer";
+  receiptLink.style.display = "inline-block";
+  receiptLink.style.margin = "10px 0";
+
+  card.append(receiptLink);
+}
 
         const status = el("select");
 
