@@ -801,6 +801,112 @@ async function getOrders(env) {
   return result.results || [];
 }
 
+async function updateOrder(request, env) {
+  const body = await readJSON(request);
+
+  const orderId = safeNumber(body?.order_id, 1);
+  const orderStatus = body?.order_status;
+  const paymentStatus = body?.payment_status;
+
+  const allowedOrderStatuses = [
+    "pending",
+    "processing",
+    "completed",
+    "cancelled"
+  ];
+
+  const allowedPaymentStatuses = [
+    "pending",
+    "paid",
+    "failed"
+  ];
+
+  if (
+    !orderId ||
+    !allowedOrderStatuses.includes(orderStatus) ||
+    !allowedPaymentStatuses.includes(paymentStatus)
+  ) {
+    return json({ error: "Invalid order details." }, 400);
+  }
+
+  const order = await env.DB.prepare(`
+    SELECT order_id, order_status
+    FROM orders
+    WHERE order_id = ?
+  `).bind(orderId).first();
+
+  if (!order) {
+    return json({ error: "Order not found." }, 404);
+  }
+
+  const itemsResult = await env.DB.prepare(`
+    SELECT variant_id, quantity
+    FROM order_items
+    WHERE order_id = ?
+  `).bind(orderId).all();
+
+  const items = itemsResult.results || [];
+  const statements = [];
+
+  // Restore stock when an order is cancelled.
+  if (
+    order.order_status !== "cancelled" &&
+    orderStatus === "cancelled"
+  ) {
+    for (const item of items) {
+      statements.push(env.DB.prepare(`
+        INSERT INTO inventory_movements
+        (variant_id, movement_type, good_change, damaged_change, reference_note)
+        VALUES (?, 'sale_cancelled', ?, 0, ?)
+      `).bind(
+        item.variant_id,
+        item.quantity,
+        `Cancellation of Order #${orderId}`
+      ));
+    }
+  }
+
+  // Deduct stock again if a cancelled order is reopened.
+  if (
+    order.order_status === "cancelled" &&
+    orderStatus !== "cancelled"
+  ) {
+    for (const item of items) {
+      const stock = await env.DB.prepare(`
+        SELECT COALESCE(SUM(good_change), 0) AS good_stock
+        FROM inventory_movements
+        WHERE variant_id = ?
+      `).bind(item.variant_id).first();
+
+      if ((stock?.good_stock || 0) < item.quantity) {
+        return json({
+          error: "Not enough stock to reopen this order."
+        }, 400);
+      }
+
+      statements.push(env.DB.prepare(`
+        INSERT INTO inventory_movements
+        (variant_id, movement_type, good_change, damaged_change, reference_note)
+        VALUES (?, 'sale', ?, 0, ?)
+      `).bind(
+        item.variant_id,
+        -item.quantity,
+        `Reopened Order #${orderId}`
+      ));
+    }
+  }
+
+  statements.push(env.DB.prepare(`
+    UPDATE orders
+    SET order_status = ?, payment_status = ?
+    WHERE order_id = ?
+  `).bind(orderStatus, paymentStatus, orderId));
+
+  await env.DB.batch(statements);
+
+  return json({ success: true });
+}
+
 async function deleteOrder(request, env) {
   const body = await readJSON(request);
   const orderId = safeNumber(body?.order_id, 1);
@@ -1173,6 +1279,11 @@ label{font-size:14px}
   object-fit:cover;
   background:var(--beige);
   border-radius:3px;
+}
+@media (min-width: 768px) {
+  .product .hero-media {
+    object-fit: contain;
+  }
 }
 .gallery-thumbs{
   display:flex;
@@ -2273,26 +2384,55 @@ async function page(name) {
       const uploader = buildMediaUploader([], "");
       form.append(uploader.element);
 
-      form.append(el("h3", "First variant"));
+     const variantsContainer = el("div");
+variantsContainer.className = "card";
 
-      [
-        "SKU",
-        "Size",
-        "Colour",
-        "Selling price (LKR)",
-        "Cost price (LKR)"
-      ].forEach((label, index) => {
-        form.append(field(
-          label,
-          [
-            "sku",
-            "size",
-            "colour",
-            "selling_price_lkr",
-            "cost_price_lkr"
-          ][index]
-        ));
-      });
+variantsContainer.append(el("h3", "Product variants"));
+
+function addVariantRow() {
+  const row = el("div");
+  row.dataset.variantRow = "true";
+  row.className = "card";
+
+  row.append(el("h4", "Variant"));
+
+  [
+    ["SKU", "sku"],
+    ["Size", "size"],
+    ["Colour", "colour"],
+    ["Selling price (LKR)", "selling_price_lkr"],
+    ["Cost price (LKR)", "cost_price_lkr"]
+  ].forEach(([label, name]) => {
+    row.append(field(label, name));
+  });
+
+  const removeButton = el("button", "Remove variant");
+  removeButton.type = "button";
+  removeButton.className = "danger";
+
+  removeButton.onclick = () => {
+    if (variantsContainer.querySelectorAll("[data-variant-row]").length > 1) {
+      row.remove();
+    } else {
+      alert("A product must have at least one variant.");
+    }
+  };
+
+  row.append(removeButton);
+  variantsContainer.append(row);
+}
+
+const addVariantButton = el("button", "Add another variant");
+addVariantButton.type = "button";
+
+addVariantButton.onclick = () => {
+  addVariantRow();
+};
+
+addVariantRow();
+
+variantsContainer.append(addVariantButton);
+form.append(variantsContainer);
 
       const button = el("button", "Save product");
       button.type = "submit";
@@ -2309,14 +2449,15 @@ async function page(name) {
         body.image_url = media.image_url || body.image_url || "";
         body.video_url = media.video_url || body.video_url || "";
 
-        body.variants = [{
-          sku: body.sku,
-          size: body.size,
-          colour: body.colour,
-          selling_price_lkr: body.selling_price_lkr,
-          cost_price_lkr: body.cost_price_lkr
-        }];
-
+       body.variants = Array.from(
+  variantsContainer.querySelectorAll("[data-variant-row]")
+).map(row => ({
+  sku: row.querySelector('[name="sku"]').value.trim(),
+  size: row.querySelector('[name="size"]').value.trim(),
+  colour: row.querySelector('[name="colour"]').value.trim(),
+  selling_price_lkr: row.querySelector('[name="selling_price_lkr"]').value,
+  cost_price_lkr: row.querySelector('[name="cost_price_lkr"]').value
+}));
         [
           "sku",
           "size",
@@ -2610,19 +2751,67 @@ async function page(name) {
             " | Order: " + order.order_status
           )
         );
-        if (
-  order.payment_method === "bank_transfer" &&
-  order.payment_receipt_url
-) {
-  const receiptLink = el("a", "View Payment Receipt");
+      if (order.payment_method === "bank_transfer") {
+  const receiptHeading = el("h4", "Customer payment receipt");
+  card.append(receiptHeading);
 
-  receiptLink.href = order.payment_receipt_url;
-  receiptLink.target = "_blank";
-  receiptLink.rel = "noopener noreferrer";
-  receiptLink.style.display = "inline-block";
-  receiptLink.style.margin = "10px 0";
+  if (order.payment_receipt_url) {
+    const receiptUrl = order.payment_receipt_url;
+    const cleanUrl = receiptUrl.split("?")[0].split("#")[0];
+    const isPDF = /\.pdf$/i.test(cleanUrl);
+    const isImage = /\.(jpg|jpeg|png|webp)$/i.test(cleanUrl);
 
-  card.append(receiptLink);
+    if (isImage) {
+      const preview = el("img");
+
+      preview.src = receiptUrl;
+      preview.alt = "Customer payment receipt";
+      preview.style.display = "block";
+      preview.style.width = "100%";
+      preview.style.maxWidth = "450px";
+      preview.style.maxHeight = "500px";
+      preview.style.objectFit = "contain";
+      preview.style.margin = "10px 0";
+      preview.style.border = "1px solid #ddd";
+      preview.style.borderRadius = "6px";
+
+      card.append(preview);
+
+    } else if (isPDF) {
+      const preview = el("iframe");
+
+      preview.src = receiptUrl;
+      preview.title = "Customer payment receipt PDF";
+      preview.style.display = "block";
+      preview.style.width = "100%";
+      preview.style.height = "450px";
+      preview.style.border = "1px solid #ddd";
+      preview.style.borderRadius = "6px";
+      preview.style.margin = "10px 0";
+
+      card.append(preview);
+
+    } else {
+      card.append(
+        el("p", "Receipt uploaded. Open it using the link below.")
+      );
+    }
+
+    const receiptLink = el("a", "Open payment receipt");
+
+    receiptLink.href = receiptUrl;
+    receiptLink.target = "_blank";
+    receiptLink.rel = "noopener noreferrer";
+    receiptLink.style.display = "inline-block";
+    receiptLink.style.margin = "10px 0";
+
+    card.append(receiptLink);
+
+  } else {
+    card.append(
+      el("p", "No payment receipt has been uploaded for this order.")
+    );
+  }
 }
 
         const status = el("select");
@@ -2647,13 +2836,29 @@ async function page(name) {
           option.selected = value === order.payment_status;
           payment.append(option);
         });
-
-       const button = el("button", "Save order");
+const button = el("button", "Save order");
 
 button.onclick = async () => {
-  // Your existing Save Order code
-};
+  button.disabled = true;
 
+  try {
+    await api("/api/admin/orders/update", {
+      method: "POST",
+      body: JSON.stringify({
+        order_id: order.order_id,
+        order_status: status.value,
+        payment_status: payment.value
+      })
+    });
+
+    alert("Order updated successfully.");
+    page("orders");
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    button.disabled = false;
+  }
+};
 const deleteButton = el("button", "Delete order");
 deleteButton.className = "danger";
 
