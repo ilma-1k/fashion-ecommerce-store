@@ -800,86 +800,34 @@ async function getOrders(env) {
   return result.results || [];
 }
 
-async function updateOrder(request, env) {
+async function deleteOrder(request, env) {
   const body = await readJSON(request);
+  const orderId = safeNumber(body?.order_id, 1);
 
-  if (!body || !safeNumber(body.order_id, 1)) {
+  if (!orderId) {
     return json({ error: "Invalid order." }, 400);
   }
 
-  const statuses = [
-    "pending",
-    "processing",
-    "completed",
-    "cancelled"
-  ];
-
-  const paymentStatuses = [
-    "pending",
-    "paid",
-    "failed"
-  ];
-
-  if (body.order_status && !statuses.includes(body.order_status)) {
-    return json({ error: "Invalid order status." }, 400);
-  }
-
-  if (
-    body.payment_status &&
-    !paymentStatuses.includes(body.payment_status)
-  ) {
-    return json({ error: "Invalid payment status." }, 400);
-  }
-
   const order = await env.DB.prepare(
-    "SELECT * FROM orders WHERE order_id = ?"
-  ).bind(body.order_id).first();
+    "SELECT order_id FROM orders WHERE order_id = ?"
+  ).bind(orderId).first();
 
   if (!order) {
     return json({ error: "Order not found." }, 404);
   }
 
-  if (
-    body.order_status === "cancelled" &&
-    order.order_status !== "cancelled"
-  ) {
-    const items = await env.DB.prepare(
-      "SELECT variant_id, quantity FROM order_items WHERE order_id = ?"
-    ).bind(body.order_id).all();
+  await env.DB.batch([
+    env.DB.prepare(
+      "DELETE FROM order_items WHERE order_id = ?"
+    ).bind(orderId),
 
-    const statements = [];
-
-    for (const item of items.results || []) {
-      statements.push(env.DB.prepare(`
-        INSERT INTO inventory_movements
-        (variant_id, movement_type, good_change, damaged_change, reference_note)
-        VALUES (?, 'cancellation', ?, 0, ?)
-      `).bind(
-        item.variant_id,
-        item.quantity,
-        `Order #${body.order_id} cancellation`
-      ));
-    }
-
-    if (statements.length) {
-      await env.DB.batch(statements);
-    }
-  }
-
-  await env.DB.prepare(`
-    UPDATE orders
-    SET order_status = COALESCE(?, order_status),
-        payment_status = COALESCE(?, payment_status)
-    WHERE order_id = ?
-  `).bind(
-    body.order_status || null,
-    body.payment_status || null,
-    body.order_id
-  ).run();
+    env.DB.prepare(
+      "DELETE FROM orders WHERE order_id = ?"
+    ).bind(orderId)
+  ]);
 
   return json({ success: true });
 }
-
 async function createOrder(request, env) {
   const body = await readJSON(request);
 
@@ -2767,6 +2715,12 @@ export default {
         ) {
           return await updateOrder(request, env);
         }
+        if (
+  path === "/api/admin/orders/delete" &&
+  method === "POST"
+) {
+  return await deleteOrder(request, env);
+}
 
         return json({
           error: "Admin API route not found."
