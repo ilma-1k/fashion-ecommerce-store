@@ -801,6 +801,7 @@ async function getOrders(env) {
   return result.results || [];
 }
 
+
 async function updateOrder(request, env) {
   const body = await readJSON(request);
 
@@ -839,73 +840,115 @@ async function updateOrder(request, env) {
     return json({ error: "Order not found." }, 404);
   }
 
-  const itemsResult = await env.DB.prepare(`
-    SELECT variant_id, quantity
-    FROM order_items
-    WHERE order_id = ?
-  `).bind(orderId).all();
+  const oldStatus = order.order_status;
 
-  const items = itemsResult.results || [];
-  const statements = [];
+  const restoringStock =
+    oldStatus !== "cancelled" &&
+    orderStatus === "cancelled";
 
-  // Restore stock when an order is cancelled.
-  if (
-    order.order_status !== "cancelled" &&
-    orderStatus === "cancelled"
-  ) {
-    for (const item of items) {
-      statements.push(env.DB.prepare(`
-        INSERT INTO inventory_movements
-        (variant_id, movement_type, good_change, damaged_change, reference_note)
-        VALUES (?, 'sale_cancelled', ?, 0, ?)
-      `).bind(
-        item.variant_id,
-        item.quantity,
-        `Cancellation of Order #${orderId}`
-      ));
-    }
-  }
+  const deductingStock =
+    oldStatus === "cancelled" &&
+    orderStatus !== "cancelled";
 
-  // Deduct stock again if a cancelled order is reopened.
-  if (
-    order.order_status === "cancelled" &&
-    orderStatus !== "cancelled"
-  ) {
-    for (const item of items) {
-      const stock = await env.DB.prepare(`
-        SELECT COALESCE(SUM(good_change), 0) AS good_stock
-        FROM inventory_movements
-        WHERE variant_id = ?
-      `).bind(item.variant_id).first();
-
-      if ((stock?.good_stock || 0) < item.quantity) {
-        return json({
-          error: "Not enough stock to reopen this order."
-        }, 400);
-      }
-
-      statements.push(env.DB.prepare(`
-        INSERT INTO inventory_movements
-        (variant_id, movement_type, good_change, damaged_change, reference_note)
-        VALUES (?, 'sale', ?, 0, ?)
-      `).bind(
-        item.variant_id,
-        -item.quantity,
-        `Reopened Order #${orderId}`
-      ));
-    }
-  }
-
-  statements.push(env.DB.prepare(`
+  let updateSQL = `
     UPDATE orders
     SET order_status = ?, payment_status = ?
     WHERE order_id = ?
-  `).bind(orderStatus, paymentStatus, orderId));
+      AND order_status = ?
+  `;
 
-  await env.DB.batch(statements);
+  // Only reopen an order if enough stock is available.
+  if (deductingStock) {
+    updateSQL += `
+      AND NOT EXISTS (
+        SELECT oi.variant_id
+        FROM order_items oi
+        WHERE oi.order_id = orders.order_id
+        GROUP BY oi.variant_id
+        HAVING (
+          SELECT COALESCE(SUM(good_change), 0)
+          FROM inventory_movements
+          WHERE variant_id = oi.variant_id
+        ) < SUM(oi.quantity)
+      )
+    `;
+  }
+
+  const statements = [
+    env.DB.prepare(updateSQL).bind(
+      orderStatus,
+      paymentStatus,
+      orderId,
+      oldStatus
+    )
+  ];
+
+  // Restore stock only when the status really changes to cancelled.
+  if (restoringStock) {
+    statements.push(env.DB.prepare(`
+      INSERT INTO inventory_movements
+      (
+        variant_id,
+        movement_type,
+        good_change,
+        damaged_change,
+        reference_note
+      )
+      SELECT
+        variant_id,
+        'sale_cancelled',
+        quantity,
+        0,
+        ?
+      FROM order_items
+      WHERE order_id = ?
+        AND changes() = 1
+    `).bind(
+      `Cancellation of Order #${orderId}`,
+      orderId
+    ));
+  }
+
+  // Deduct stock again only when reopening a cancelled order.
+  if (deductingStock) {
+    statements.push(env.DB.prepare(`
+      INSERT INTO inventory_movements
+      (
+        variant_id,
+        movement_type,
+        good_change,
+        damaged_change,
+        reference_note
+      )
+      SELECT
+        variant_id,
+        'sale',
+        -quantity,
+        0,
+        ?
+      FROM order_items
+      WHERE order_id = ?
+        AND changes() = 1
+    `).bind(
+      `Reopened Order #${orderId}`,
+      orderId
+    ));
+  }
+
+  const results = await env.DB.batch(statements);
+
+  // The order may have changed while another admin was updating it,
+  // or there may not be enough stock to reopen it.
+  if (!(results[0]?.meta?.changes > 0)) {
+    return json({
+      error: "The order could not be updated. It may have been changed by another admin, or there is not enough stock to reopen it. Refresh and try again."
+    }, 409);
+  }
 
   return json({ success: true });
 }
+
+
 
 async function deleteOrder(request, env) {
   const body = await readJSON(request);
@@ -915,26 +958,38 @@ async function deleteOrder(request, env) {
     return json({ error: "Invalid order." }, 400);
   }
 
-  const order = await env.DB.prepare(
-    "SELECT order_id FROM orders WHERE order_id = ?"
-  ).bind(orderId).first();
+  const order = await env.DB.prepare(`
+    SELECT order_id, order_status
+    FROM orders
+    WHERE order_id = ?
+  `).bind(orderId).first();
 
   if (!order) {
     return json({ error: "Order not found." }, 404);
   }
 
-  await env.DB.batch([
-    env.DB.prepare(
-      "DELETE FROM order_items WHERE order_id = ?"
-    ).bind(orderId),
+  if (order.order_status !== "cancelled") {
+    return json({
+      error: "Only cancelled orders can be deleted. This protects your stock records."
+    }, 409);
+  }
 
-    env.DB.prepare(
-      "DELETE FROM orders WHERE order_id = ?"
-    ).bind(orderId)
+  await env.DB.batch([
+    env.DB.prepare(`
+      DELETE FROM order_items
+      WHERE order_id = ?
+    `).bind(orderId),
+
+    env.DB.prepare(`
+      DELETE FROM orders
+      WHERE order_id = ?
+        AND order_status = 'cancelled'
+    `).bind(orderId)
   ]);
 
   return json({ success: true });
 }
+
 async function createOrder(request, env) {
   const body = await readJSON(request);
 
@@ -1066,34 +1121,56 @@ if (body.payment_method === "bank_transfer") {
 
   const total = subtotal + DELIVERY_FEE_LKR;
 
-  const insertOrder = await env.DB.prepare(`
-  INSERT INTO orders
-  (customer_name, phone, delivery_address, payment_method,
-   payment_status, order_status, subtotal_lkr, delivery_fee_lkr,
-   total_lkr, payment_receipt_url)
-  VALUES (?, ?, ?, ?, 'pending', 'pending', ?, ?, ?, ?)
-`).bind(
-  String(body.customer_name).trim(),
-  String(body.phone).trim(),
-  String(body.delivery_address).trim(),
-  body.payment_method,
-  subtotal,
-  DELIVERY_FEE_LKR,
-  total,
-  paymentReceiptUrl
-).run();
-
-  const orderId = insertOrder.meta.last_row_id;
+  
   const statements = [];
 
+  // Insert the order first.
+  statements.push(env.DB.prepare(`
+    INSERT INTO orders
+    (
+      customer_name,
+      phone,
+      delivery_address,
+      payment_method,
+      payment_status,
+      order_status,
+      subtotal_lkr,
+      delivery_fee_lkr,
+      total_lkr,
+      payment_receipt_url
+    )
+    VALUES (?, ?, ?, ?, 'pending', 'pending', ?, ?, ?, ?)
+  `).bind(
+    String(body.customer_name).trim(),
+    String(body.phone).trim(),
+    String(body.delivery_address).trim(),
+    body.payment_method,
+    subtotal,
+    DELIVERY_FEE_LKR,
+    total,
+    paymentReceiptUrl
+  ));
+
+  // Insert order items using the order created above.
   for (const item of items) {
     statements.push(env.DB.prepare(`
       INSERT INTO order_items
-      (order_id, variant_id, product_name, sku, size, colour,
-       quantity, unit_price_lkr, line_total_lkr)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (
+        order_id,
+        variant_id,
+        product_name,
+        sku,
+        size,
+        colour,
+        quantity,
+        unit_price_lkr,
+        line_total_lkr
+      )
+      SELECT
+        (SELECT MAX(order_id) FROM orders),
+        ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE changes() = 1
     `).bind(
-      orderId,
       item.variant_id,
       item.product_name,
       item.sku,
@@ -1103,19 +1180,53 @@ if (body.payment_method === "bank_transfer") {
       item.unit_price_lkr,
       item.line_total_lkr
     ));
+  }
 
+  // Deduct stock for every ordered variant.
+  for (const item of items) {
     statements.push(env.DB.prepare(`
       INSERT INTO inventory_movements
-      (variant_id, movement_type, good_change, damaged_change, reference_note)
-      VALUES (?, 'sale', ?, 0, ?)
+      (
+        variant_id,
+        movement_type,
+        good_change,
+        damaged_change,
+        reference_note
+      )
+      SELECT
+        ?,
+        'sale',
+        ?,
+        0,
+        'Order #' || (SELECT MAX(order_id) FROM orders)
+      WHERE changes() = 1
     `).bind(
       item.variant_id,
-      -item.quantity,
-      `Order #${orderId}`
+      -item.quantity
     ));
   }
 
-  await env.DB.batch(statements);
+  let batchResults;
+
+  try {
+    batchResults = await env.DB.batch(statements);
+  } catch (error) {
+    if (String(error).includes("Not enough good stock")) {
+      return json({
+        error: "Some items are no longer available in the requested quantity. Please refresh your cart."
+      }, 409);
+    }
+
+    throw error;
+  }
+
+  const orderId = batchResults[0]?.meta?.last_row_id;
+
+  if (!orderId) {
+    return json({
+      error: "Could not create your order."
+    }, 500);
+  }
 
   return json({
     success: true,
@@ -1905,7 +2016,12 @@ document.getElementById("checkoutForm").onsubmit = async event => {
       "Your cart is empty.";
     return;
   }
+  const form = event.target;
+  const submitButton = form.querySelector('button[type="submit"]');
 
+  if (submitButton.disabled) return;
+
+  submitButton.disabled = true;
   const form = event.target;
   const formData = new FormData(form);
   const paymentMethod = formData.get("payment_method");
@@ -2017,8 +2133,10 @@ document.getElementById("checkoutForm").onsubmit = async event => {
     document.getElementById("trackMessage").textContent =
       "Your order number and phone number have been filled in. Click Find My Order to view your order details.";
 
-  } catch (error) {
+   } catch (error) {
     message.textContent = error.message;
+  } finally {
+    submitButton.disabled = false;
   }
 };
 
