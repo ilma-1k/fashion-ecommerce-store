@@ -2021,8 +2021,7 @@ document.getElementById("checkoutForm").onsubmit = async event => {
 
   if (submitButton.disabled) return;
 
-  submitButton.disabled = true;
-  const form = event.target;
+   submitButton.disabled = true;
   const formData = new FormData(form);
   const paymentMethod = formData.get("payment_method");
   const message = document.getElementById("checkoutMessage");
