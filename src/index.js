@@ -1904,7 +1904,7 @@ footer {
 
   <img
     class="ifo-hero-logo"
-    src=src="https://res.cloudinary.com/fyd8lgt8/image/upload/v1798391660/WhatsApp_Image_2026-12-27_at_22.00.42.jpg"
+    src=src=https://res.cloudinary.com/fyd8lgt8/image/upload/v1798391660/WhatsApp_Image_2026-12-27_at_22.00.42.jpg
     alt="Ilma Factory Outlet - Ready Made Garments"
   >
 
