@@ -1836,12 +1836,45 @@ footer {
     scroll-behavior: auto !important;
   }
 }
+.ifo-header-logo {
+  width: 75px;
+  height: 75px;
+  object-fit: contain;
+  display: block;
+}
+
+.ifo-hero-logo {
+  width: min(82%, 410px);
+  height: auto;
+  object-fit: contain;
+  background: var(--ifo-ivory);
+  padding: 10px;
+  box-shadow: 0 15px 40px rgba(0,0,0,.12);
+  animation: ifoFadeIn 1.2s ease both;
+}
+
+@media(max-width:760px) {
+  .ifo-header-logo {
+    width: 60px;
+    height: 60px;
+  }
+
+  .ifo-hero-logo {
+    width: min(78%, 300px);
+  }
+}
 </style>
 </head>
 <body>
 
 <header>
-  <h2>I.F.O.</h2>
+  <a href="/" aria-label="Home">
+    <img
+      class="ifo-header-logo"
+      src="https://res.cloudinary.com/fyd8lgt8/image/upload/v1798390060/WhatsApp_Image_2026-12-27_at_22.00.42.jpg"
+      alt="Ilma Factory Outlet Logo"
+    >
+  </a>
   <nav>
     <a href="/">Home</a>
     <a href="#products">Shop</a>
@@ -1870,15 +1903,18 @@ footer {
     </div>
 
     <div class="ifo-hero-art">
-      <div class="ifo-art-circle">
-        <span class="ifo-art-word">I.F.O.</span>
-      </div>
 
-      <span class="ifo-art-caption">
-        A style of your own
-      </span>
-    </div>
+  <img
+    class="ifo-hero-logo"
+    src="YOUR_CLOUDINARY_LOGO_URL"
+    alt="Ilma Factory Outlet - Ready Made Garments"
+  >
 
+  <span class="ifo-art-caption">
+    A style of your own
+  </span>
+
+</div>
   </section>
 
   <section class="ifo-intro">
