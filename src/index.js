@@ -1847,10 +1847,9 @@ footer {
   width: min(82%, 410px);
   height: auto;
   object-fit: contain;
-  background: var(--ifo-ivory);
+  background: #faf8f2;
   padding: 10px;
   box-shadow: 0 15px 40px rgba(0,0,0,.12);
-  animation: ifoFadeIn 1.2s ease both;
 }
 
 @media(max-width:760px) {
@@ -1901,12 +1900,11 @@ footer {
         Explore the collection
       </a>
     </div>
-
-    <div class="ifo-hero-art">
+<div class="ifo-hero-art">
 
   <img
     class="ifo-hero-logo"
-    src="YOUR_CLOUDINARY_LOGO_URL"
+    src="https://res.cloudinary.com/fyd8lgt8/image/upload/v1798390060/WhatsApp_Image_2026-12-27_at_22.00.42.jpg"
     alt="Ilma Factory Outlet - Ready Made Garments"
   >
 
