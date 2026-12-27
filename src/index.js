@@ -1387,7 +1387,7 @@ label{font-size:14px}
 .product .hero-media{
   width:100%;
   height:250px;
-  object-fit:cover;
+  object-fit:contain;
   background:var(--beige);
   border-radius:3px;
 }
