@@ -1507,6 +1507,336 @@ function shopPage() {
 <meta name="theme-color" content="#171717">
 <title>I.F.O. | Galle</title>
 <style>${styles}</style>
+<style>
+:root {
+  --ifo-olive: #68704b;
+  --ifo-olive-dark: #414832;
+  --ifo-beige: #e9dfcf;
+  --ifo-ivory: #faf8f2;
+  --ifo-black: #202019;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background: var(--ifo-ivory);
+  color: var(--ifo-black);
+  font-family: Georgia, "Times New Roman", serif;
+}
+
+header {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  padding: 20px 6%;
+  background: rgba(250,248,242,.96);
+  color: var(--ifo-black);
+  border-bottom: 1px solid #e5dece;
+  backdrop-filter: blur(12px);
+}
+
+header h2 {
+  font-family: Georgia, serif;
+  font-size: 27px;
+  letter-spacing: 6px;
+  font-weight: 600;
+}
+
+nav {
+  gap: 25px;
+}
+
+nav a {
+  color: var(--ifo-black);
+  font-family: Arial, sans-serif;
+  font-size: 12px;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+  transition: color .25s ease;
+}
+
+nav a:hover {
+  color: var(--ifo-olive);
+}
+
+main {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 0 5%;
+}
+
+.ifo-hero {
+  min-height: 570px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  overflow: hidden;
+  margin: 35px 0 75px;
+  background: var(--ifo-beige);
+  animation: ifoFadeIn .9s ease both;
+}
+
+.ifo-hero-copy {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 65px 9%;
+}
+
+.ifo-eyebrow {
+  font-family: Arial, sans-serif;
+  font-size: 11px;
+  letter-spacing: 4px;
+  color: var(--ifo-olive-dark);
+  text-transform: uppercase;
+  margin-bottom: 25px;
+}
+
+.ifo-hero h1 {
+  font-size: clamp(45px, 6vw, 76px);
+  line-height: 1.04;
+  font-weight: 400;
+  letter-spacing: -2px;
+  margin: 0 0 22px;
+}
+
+.ifo-hero-copy p {
+  font-family: Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.9;
+  color: #625e52;
+  max-width: 360px;
+  margin-bottom: 28px;
+}
+
+.ifo-button {
+  display: inline-block;
+  padding: 16px 28px;
+  background: var(--ifo-olive-dark);
+  color: white;
+  text-decoration: none;
+  font-family: Arial, sans-serif;
+  font-size: 11px;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+  transition: all .3s ease;
+}
+
+.ifo-button:hover {
+  background: var(--ifo-black);
+  transform: translateY(-3px);
+}
+
+.ifo-hero-art {
+  min-height: 570px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse at 50% 45%, #f8f1e5 0%, transparent 48%),
+    linear-gradient(140deg, #879071, #596348);
+}
+
+.ifo-art-circle {
+  width: min(70%, 390px);
+  aspect-ratio: 1;
+  border: 1px solid rgba(250,248,242,.7);
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #faf8f2;
+  text-align: center;
+  position: relative;
+}
+
+.ifo-art-circle::before {
+  content: "";
+  position: absolute;
+  inset: 16px;
+  border: 1px solid rgba(250,248,242,.35);
+  border-radius: 50%;
+}
+
+.ifo-art-word {
+  font-size: clamp(45px, 7vw, 86px);
+  letter-spacing: 9px;
+  font-weight: 400;
+}
+
+.ifo-art-caption {
+  position: absolute;
+  bottom: 35px;
+  right: 35px;
+  color: white;
+  font-family: Arial, sans-serif;
+  font-size: 10px;
+  letter-spacing: 3px;
+  text-transform: uppercase;
+}
+
+.ifo-intro {
+  text-align: center;
+  margin: 70px auto 45px;
+}
+
+.ifo-intro span {
+  font-family: Arial, sans-serif;
+  color: var(--ifo-olive);
+  font-size: 10px;
+  letter-spacing: 4px;
+  text-transform: uppercase;
+}
+
+.ifo-intro h2 {
+  font-size: clamp(32px, 4vw, 48px);
+  font-weight: 400;
+  margin: 15px 0;
+}
+
+#products {
+  scroll-margin-top: 100px;
+}
+
+.grid {
+  gap: 24px;
+}
+
+.product {
+  border: 1px solid #e9e2d6;
+  border-radius: 0;
+  padding: 13px;
+  background: #fffefa;
+  transition: transform .35s ease, box-shadow .35s ease;
+}
+
+.product:hover {
+  transform: translateY(-6px);
+  box-shadow: 0 15px 35px rgba(50,45,30,.09);
+}
+
+.product .hero-media {
+  height: 320px;
+  object-fit: contain !important;
+  background: #f0ebdf;
+  border-radius: 0;
+}
+
+.product h3 {
+  font-family: Georgia, serif;
+  font-size: 19px;
+  font-weight: 400;
+}
+
+.product .price {
+  color: var(--ifo-olive-dark);
+  font-family: Arial, sans-serif;
+}
+
+.gallery-thumbs img {
+  border-radius: 0;
+}
+
+button, .button {
+  background: var(--ifo-olive-dark);
+  border-radius: 0;
+  font-family: Arial, sans-serif;
+  letter-spacing: 1px;
+  transition: all .25s ease;
+}
+
+button:hover {
+  background: var(--ifo-black);
+}
+
+#cart {
+  margin-top: 70px;
+  padding: 35px;
+  border-radius: 0;
+}
+
+#cart h2 {
+  font-size: 29px;
+}
+
+footer {
+  background: var(--ifo-olive-dark);
+  color: white;
+  font-family: Arial, sans-serif;
+  letter-spacing: 2px;
+  font-size: 11px;
+}
+
+@keyframes ifoFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media(max-width: 760px) {
+  header {
+    padding: 16px 5%;
+  }
+
+  header h2 {
+    font-size: 23px;
+  }
+
+  nav {
+    gap: 13px;
+  }
+
+  nav a {
+    font-size: 10px;
+  }
+
+  main {
+    padding: 0 4%;
+  }
+
+  .ifo-hero {
+    grid-template-columns: 1fr;
+    margin: 20px 0 50px;
+  }
+
+  .ifo-hero-copy {
+    padding: 55px 8%;
+  }
+
+  .ifo-hero-art {
+    min-height: 350px;
+  }
+
+  .ifo-hero h1 {
+    font-size: 49px;
+  }
+
+  .product .hero-media {
+    height: 260px;
+  }
+
+  #cart {
+    padding: 20px;
+  }
+}
+
+@media(prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+</style>
 </head>
 <body>
 
@@ -1521,10 +1851,42 @@ function shopPage() {
 </header>
 
 <main>
-  <section class="card">
-    <h1>Style that speaks.</h1>
-    <p>Discover your everyday style.</p>
-    <p class="muted">Galle, Sri Lanka</p>
+
+  <section class="ifo-hero">
+
+    <div class="ifo-hero-copy">
+      <span class="ifo-eyebrow">I.F.O. · Galle, Sri Lanka</span>
+
+      <h1>Wear your<br>own story.</h1>
+
+      <p>
+        Discover a collection created for your everyday moments.
+        Timeless style, thoughtful details and effortless confidence.
+      </p>
+
+      <a href="#products" class="ifo-button">
+        Explore the collection
+      </a>
+    </div>
+
+    <div class="ifo-hero-art">
+      <div class="ifo-art-circle">
+        <span class="ifo-art-word">I.F.O.</span>
+      </div>
+
+      <span class="ifo-art-caption">
+        A style of your own
+      </span>
+    </div>
+
+  </section>
+
+  <section class="ifo-intro">
+    <span>Discover I.F.O.</span>
+    <h2>Find your next favourite.</h2>
+    <p class="muted">
+      Explore our latest collections.
+    </p>
   </section>
 
   <h2 id="products">Our Collection</h2>
